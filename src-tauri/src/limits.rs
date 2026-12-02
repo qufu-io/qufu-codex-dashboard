@@ -1526,7 +1526,7 @@ impl Estimator {
         if let Ok(v) = self.incoming.try_recv() {
             self.accept(v);
         }
-        if (now - self.last_scan >= 30 || account_changed) && !self.scanning {
+        if (now - self.last_scan >= 10 || account_changed) && !self.scanning {
             self.last_scan = now;
             self.scanning = self.jobs.send(Job::Scan(quota.clone())).is_ok();
         }

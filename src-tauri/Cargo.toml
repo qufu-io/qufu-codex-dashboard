@@ -1,6 +1,6 @@
 [package]
 name = "qufu-codex-dashboard"
-version = "1.1.0"
+version = "1.2.0"
 authors = ["alper@qufu.io"]
 license = "MIT"
 repository = "https://github.com/qufu-io/qufu-codex-dashboard"
@@ -31,7 +31,7 @@ tauri-plugin-opener = "2"
 gtk = "0.18"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Media_Audio"] }
 
 [profile.release]
 strip = true

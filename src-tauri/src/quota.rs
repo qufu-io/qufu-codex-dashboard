@@ -10,6 +10,8 @@ use std::{
     time::Duration,
 };
 
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Default)]
 pub struct Feed {
     pub latest: Arc<Mutex<Option<Value>>>,
@@ -72,21 +74,34 @@ fn request(
 }
 impl Feed {
     pub fn start(&self) {
+        self.start_with(|_| {});
+    }
+
+    pub(crate) fn start_with(&self, mut on_reading: impl FnMut(&Value) + Send + 'static) {
         let feed = self.clone();
         std::thread::spawn(move || {
             while !feed.stopped.load(Ordering::Relaxed) {
-                let _ = feed.connected();
+                let next_poll = std::time::Instant::now() + POLL_INTERVAL;
+                let reading = feed.connected().ok().flatten();
                 feed.disconnect();
-                for _ in 0..30 {
-                    if feed.stopped.load(Ordering::Relaxed) {
+                if let Some(reading) = reading {
+                    if let Ok(mut latest) = feed.latest.lock() {
+                        *latest = Some(reading.clone());
+                    }
+                    if !feed.stopped.load(Ordering::Relaxed) {
+                        on_reading(&reading);
+                    }
+                }
+                while let Some(left) = next_poll.checked_duration_since(std::time::Instant::now()) {
+                    if feed.is_stopped() {
                         return;
                     }
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(left.min(Duration::from_secs(1)));
                 }
             }
         });
     }
-    fn connected(&self) -> Result<(), ()> {
+    fn connected(&self) -> Result<Option<Value>, ()> {
         let exe = executable().ok_or(())?;
         let mut cmd = Command::new(exe);
         cmd.arg("app-server")
@@ -126,11 +141,11 @@ impl Feed {
         if value["primary"]["used_percent"].is_number()
             || value["secondary"]["used_percent"].is_number()
         {
-            *self.latest.lock().map_err(|_| ())? = Some(
+            return Ok(Some(
                 json!({"at":chrono::Utc::now().timestamp(),"value":value,"source":"Codex account/rateLimits/read","stale":false}),
-            );
+            ));
         }
-        Ok(())
+        Ok(None)
     }
     fn disconnect(&self) {
         if let Ok(mut p) = self.child.lock() {
@@ -143,6 +158,9 @@ impl Feed {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.disconnect();
+    }
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
     }
     pub fn snapshot(&self) -> Option<Value> {
         let mut v = self.latest.lock().ok()?.clone()?;
