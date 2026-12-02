@@ -2,6 +2,13 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.0 — 2026-12-02
+
+- Start monitoring in the Windows tray at sign-in after installation. Quit closes the windows and leaves the monitor running. Stop monitoring and exit ends the process.
+- Scan sessions and record live quota about every ten seconds. A confirmed five-hour or weekly reset plays the bundled handbell or a local WAV on Windows.
+
+See [bilingual release notes](docs/CHANGES-1.2.0.md).
+
 ## 1.1.0 — 2026-11-19
 
 - Include GPT-6.2 Sol and Astra in weekly token and API-dollar estimates. Use GPT-6.2 Sol as the budget reference at the same numerical scale.

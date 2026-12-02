@@ -2,6 +2,7 @@ pub mod data;
 pub mod limits;
 pub mod pricing;
 pub mod quota;
+mod reset_alert;
 mod turns;
 mod updates;
 use serde_json::{json, Value};
@@ -19,11 +20,38 @@ fn restore_opacity(window: &tauri::WebviewWindow) {
 }
 
 fn show_main(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    let window = app.get_webview_window("main").or_else(|| {
+        let config = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")?;
+        tauri::WebviewWindowBuilder::from_config(app, config)
+            .ok()?
+            .build()
+            .ok()
+    });
+    if let Some(window) = window {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         restore_opacity(&window);
+    }
+}
+
+fn request_show_main(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || show_main(&handle));
+}
+
+fn hide_dashboard(app: &tauri::AppHandle) {
+    use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+    let _ = app.save_window_state(StateFlags::all() - StateFlags::VISIBLE);
+    for label in ["history", "main"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.destroy();
+        }
     }
 }
 
@@ -51,7 +79,18 @@ fn tray_menu(
         true,
         None::<&str>,
     )?;
-    Menu::with_items(app, &[&show, &quit])
+    let stop = MenuItem::with_id(
+        app,
+        "stop",
+        if english {
+            "Stop monitoring and exit"
+        } else {
+            "Takibi durdur ve çık"
+        },
+        true,
+        None::<&str>,
+    )?;
+    Menu::with_items(app, &[&show, &quit, &stop])
 }
 #[tauri::command]
 fn menu_language(app: tauri::AppHandle, language: String) -> Result<(), String> {
@@ -73,13 +112,11 @@ async fn snapshot(
         .lock()
         .map_err(|_| "Veri okuyucu kilidi açılamadı".to_string())?
         .snapshot(selected.as_deref())?;
+    let mut estimator = estimator.lock().map_err(|e| e.to_string())?;
     if let Some(q) = feed.snapshot() {
         value["quota"] = q;
     }
-    let estimates = estimator
-        .lock()
-        .map_err(|e| e.to_string())?
-        .update(&value["quota"]);
+    let estimates = estimator.update(&value["quota"]);
     attach_estimates(&mut value, &estimates);
     value["pricing"] = pricing::info();
     Ok(value)
@@ -287,11 +324,18 @@ pub fn diagnose() -> Result<Value, String> {
     Ok(v)
 }
 pub fn run() {
+    use tauri_plugin_window_state::StateFlags;
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main(app);
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if !args.iter().any(|arg| arg == "--background") {
+                request_show_main(app);
+            }
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .manage(updates::UpdateState::default())
@@ -316,39 +360,55 @@ pub fn run() {
             app.manage(Mutex::new(limits::Estimator::new(
                 app.path().app_data_dir()?,
             )));
-            app.state::<quota::Feed>().start();
-            pricing::start(app.path().app_config_dir()?);
+            let config_dir = app.path().app_config_dir()?;
+            pricing::start(config_dir.clone());
+            let mut reset_alert = reset_alert::ResetAlert::default();
+            app.state::<quota::Feed>().start_with(move |reading| {
+                if reset_alert.observe(reading) {
+                    reset_alert::play(&config_dir);
+                }
+            });
+            let handle = app.handle().clone();
+            let feed = app.state::<quota::Feed>().inner().clone();
+            std::thread::spawn(move || {
+                while !feed.is_stopped() {
+                    if let Ok(mut estimator) = handle.state::<Mutex<limits::Estimator>>().lock() {
+                        let quota = feed.snapshot().unwrap_or(Value::Null);
+                        estimator.update(&quota);
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            });
             use tauri::tray::TrayIconBuilder;
-            let menu = tray_menu(app.handle(), "en")?;
+            let language = load_settings(app.handle().clone())
+                .ok()
+                .and_then(|v| v["language"].as_str().map(str::to_owned));
+            let menu = tray_menu(app.handle(), language.as_deref().unwrap_or("en"))?;
             TrayIconBuilder::with_id("qufu")
                 .icon(tauri::image::Image::from_bytes(include_bytes!(
                     "../icons/tray.png"
                 ))?)
                 .tooltip("Qufu Codex Dashboard")
                 .menu(&menu)
-                .on_menu_event(|app, event| {
-                    if event.id.as_ref() == "quit" {
-                        app.exit(0);
-                    } else {
-                        show_main(app);
-                    }
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "stop" => app.exit(0),
+                    "quit" => hide_dashboard(app),
+                    "show" => request_show_main(app),
+                    _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
                     if matches!(event, tauri::tray::TrayIconEvent::DoubleClick { .. }) {
-                        show_main(tray.app_handle());
+                        request_show_main(tray.app_handle());
                     }
                 })
                 .build(app)?;
-            if let Some(window) = app.get_webview_window("main") {
-                window.show()?;
+            if !std::env::args().any(|arg| arg == "--background") {
+                show_main(app.handle());
             }
             Ok(())
         })
         .on_window_event(|w, event| {
             if w.label() == "history" {
-                if matches!(event, tauri::WindowEvent::Destroyed) {
-                    show_main(w.app_handle());
-                }
                 return;
             }
             if matches!(event, tauri::WindowEvent::Focused(true)) {
@@ -358,14 +418,17 @@ pub fn run() {
             }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = w.hide();
+                let app = w.app_handle().clone();
+                let _ = w.run_on_main_thread(move || hide_dashboard(&app));
             }
         })
         .build(tauri::generate_context!())
         .expect("Qufu Dashboard başlatılamadı")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                app.state::<quota::Feed>().stop();
-            }
+        .run(|app, event| match event {
+            tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } => api.prevent_exit(),
+            tauri::RunEvent::Exit => app.state::<quota::Feed>().stop(),
+            _ => {}
         });
 }

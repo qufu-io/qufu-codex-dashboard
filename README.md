@@ -4,11 +4,11 @@ Understand your Codex usage in one compact desktop window. Track local sessions,
 
 [![Source checks](https://github.com/qufu-io/qufu-codex-dashboard/actions/workflows/ci.yml/badge.svg)](https://github.com/qufu-io/qufu-codex-dashboard/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE) [![Latest release](https://img.shields.io/github/v/release/qufu-io/qufu-codex-dashboard)](https://github.com/qufu-io/qufu-codex-dashboard/releases/latest)
 
-**Open source · MIT · Version 1.1.0 · Windows · Author: [alper@qufu.io](mailto:alper@qufu.io)**
+**Open source · MIT · Version 1.2.0 · Windows · Author: [alper@qufu.io](mailto:alper@qufu.io)**
 
 **Future releases are Windows-only. Linux packages remain available in historical releases through 1.0.7. / Yeni resmî paketler yalnız Windows için üretilecek; Linux paketleri 1.0.7 ve önceki yayınlarda kalır.**
 
-[Source](https://github.com/qufu-io/qufu-codex-dashboard) · [Contribute](CONTRIBUTING.md) · [Download 1.1.0](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.1.0) · [Türkçe](#türkçe) · [English](#english) · [qufu.io](https://qufu.io)
+[Source](https://github.com/qufu-io/qufu-codex-dashboard) · [Contribute](CONTRIBUTING.md) · [Download 1.2.0](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.2.0) · [Türkçe](#türkçe) · [English](#english) · [qufu.io](https://qufu.io)
 
 <p align="center">
   <img src="docs/images/dashboard-1.0.6.png" width="300" alt="Qufu Codex Dashboard with illustrative workspace and task measurements">
@@ -17,7 +17,7 @@ Understand your Codex usage in one compact desktop window. Track local sessions,
 *Illustrative data; no personal session information. / Örnek veriler; kişisel session bilgisi içermez.*
 
 
-[What’s new / Yenilikler](docs/CHANGES-1.1.0.md) · [Changelog](CHANGELOG.md) · [Measurement methodology / Ölçüm yöntemi](docs/MEASUREMENTS.md) · [Privacy / Gizlilik](docs/PRIVACY.md)
+[What’s new / Yenilikler](docs/CHANGES-1.2.0.md) · [Changelog](CHANGELOG.md) · [Measurement methodology / Ölçüm yöntemi](docs/MEASUREMENTS.md) · [Privacy / Gizlilik](docs/PRIVACY.md)
 
 | Measurement / Ölçüm | Source and meaning / Kaynak ve anlam |
 | --- | --- |
@@ -46,19 +46,19 @@ Qufu Codex Dashboard, Codex kullanımını küçük bir masaüstü penceresinden
 
 Uygulama **ücretsiz ve MIT lisanslı açık kaynaklıdır**. [Kaynak kodunu](https://github.com/qufu-io/qufu-codex-dashboard) inceleyebilir, değiştirebilir ve lisans koşullarıyla paylaşabilirsin. İndirme için GitHub hesabı gerekmez.
 
-1. [1.1.0 sürümünü aç](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.1.0).
+1. [1.2.0 sürümünü aç](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.2.0).
 2. **Assets** bölümünü genişlet.
 3. İşletim sistemine uygun paketi indir:
 
 | Platform | Paket | Kurulum |
 | --- | --- | --- |
 | Windows x64 | `*_x64-setup.exe` | Dosyayı çalıştır; kurulumdan sonra Başlat menüsünden aç. |
-| Windows x64, taşınabilir | `QufuCodexDashboard-1.1.0.exe` | Dosyayı çalıştır. WebView2 kurulu olmalı. |
+| Windows x64, taşınabilir | `QufuCodexDashboard-1.2.0.exe` | Dosyayı çalıştır. WebView2 kurulu olmalı. |
 
 **Gereksinimler:** Yerel session verisi oluşturan Codex kurulumu. Canlı hesap limitleri için oturum açılmış Codex CLI (`codex` komutu PATH üzerinde) gerekir. Windows kurucusu WebView2'yi kontrol eder; eksikse internetten indirip otomatik kurar. WebView2 kurulumu başarısız olursa uygulama kurulumu durur. Linux'ta WebKitGTK 4.1 ve çalışan bir masaüstü oturumu gerekir; GNOME'da tray için AppIndicator eklentisi gerekebilir. Wayland, pencere konumunu ve her zaman üstte davranışını sınırlandırabilir.
 
 
-**Güncelleme:** Eski uygulamayı tray menüsündeki **Quit / Çıkış** ile kapat, ardından yeni kurulumu çalıştır. Pencerenin X düğmesi uygulamayı tray'e gizler.
+**Güncelleme:** Kurucuyu elle çalıştırmadan önce tepsiden uygulamayı tamamen kapat. Yeni sürümlerde bunun için **Takibi durdur ve çık** düğmesini kullan.
 
 ### Kullanım
 
@@ -114,16 +114,16 @@ Qufu Codex Dashboard is a compact Tauri 2 desktop monitor for local Codex usage 
 
 The application is **free and open source under MIT**. [Browse, modify and contribute to the source](https://github.com/qufu-io/qufu-codex-dashboard). Downloads are public and require no GitHub account.
 
-Open [Release 1.1.0 → Assets](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.1.0) and select your package:
+Open [Release 1.2.0 → Assets](https://github.com/qufu-io/qufu-codex-dashboard/releases/tag/v1.2.0) and select your package:
 
 | Platform | Package | Installation |
 | --- | --- | --- |
 | Windows x64 | `*_x64-setup.exe` | Run the installer, then open the app from the Start menu. |
-| Windows x64 portable | `QufuCodexDashboard-1.1.0.exe` | Run the executable; WebView2 must be installed. |
+| Windows x64 portable | `QufuCodexDashboard-1.2.0.exe` | Run the executable; WebView2 must be installed. |
 
 Local Codex session records are required. Live account limits require a signed-in Codex CLI available as `codex` on PATH. The Windows installer detects WebView2 and automatically downloads/installs it when missing; this requires internet access. Installation stops if the runtime cannot be installed. Linux requires WebKitGTK 4.1 and a graphical session; GNOME may need an AppIndicator extension for the tray. Wayland can restrict window positioning and always-on-top behavior.
 
-Before updating, use **Quit** in the tray menu to close the running app. Closing the window only hides it to the tray.
+Before running a standalone installer, exit the running app from the tray. In new versions, use **Stop monitoring and exit**.
 
 ### Use and accuracy
 
@@ -196,3 +196,15 @@ Development commits credit [qufu-io](https://github.com/qufu-io) as author and [
 Copyright © 2026 alper@qufu.io. Licensed under [MIT](LICENSE). This is an independent community project, not an official OpenAI product or endorsement.
 
 The in-app Qufu logo is supplied by the author. System icons use the approved Lucide Square Activity adaptation; see the [ISC license and attribution](docs/third-party/LUCIDE-LICENSE).
+
+## Background monitoring and reset chime
+
+The Windows installer starts Qufu Dashboard in the tray when you sign in. **Quit** closes the windows and keeps monitoring active. **Stop monitoring and exit** ends the process. You can disable automatic launch in Windows Startup Apps.
+
+The monitor checks the signed-in account and scans local sessions for changes about every 10 seconds. A short poll gap, the same verified account and an advanced reset timestamp after the previous window expired are required for the alert. The first reading establishes a baseline. Simultaneous resets play one ten-second handbell. To use your own clip, save a PCM WAV as `reset-chime.wav` in the app configuration folder at `%APPDATA%\com.qufu.codexdashboard` and restart the app. The bundled chime is an original recording-style synthesis.
+
+## Arka plan takibi ve teneffüs zili
+
+Windows kurucusu uygulamayı oturum açıldığında sistem tepsisinde başlatır. **Çıkış** pencereleri kapatır ve kota takibi sürer. **Takibi durdur ve çık** uygulamayı tamamen kapatır. Otomatik başlangıcı Windows'un Başlangıç Uygulamaları ekranından kapatabilirsin.
+
+Hesap kotası ve yerel oturumlardaki değişiklikler yaklaşık 10 saniyede bir kontrol edilir. Aynı doğrulanmış hesabın beş saatlik veya haftalık kotası sıfırlandığında varsayılan on saniyelik el çanı duyulur. İlk ölçüm başlangıç noktasıdır. Kendi zilin için bir PCM WAV dosyasını `%APPDATA%\com.qufu.codexdashboard` klasörüne `reset-chime.wav` adıyla koyup uygulamayı yeniden başlat.
