@@ -363,11 +363,12 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             pricing::start(config_dir.clone());
             let mut reset_alert = reset_alert::ResetAlert::default();
-            app.state::<quota::Feed>().start_with(move |reading| {
-                if reset_alert.observe(reading) {
-                    reset_alert::play(&config_dir);
-                }
-            });
+            app.state::<quota::Feed>()
+                .start_with(move |reading, reset_credits| {
+                    if reset_alert.observe(reading, reset_credits) {
+                        reset_alert::play(&config_dir);
+                    }
+                });
             let handle = app.handle().clone();
             let feed = app.state::<quota::Feed>().inner().clone();
             std::thread::spawn(move || {
