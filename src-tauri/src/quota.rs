@@ -74,22 +74,25 @@ fn request(
 }
 impl Feed {
     pub fn start(&self) {
-        self.start_with(|_| {});
+        self.start_with(|_, _| {});
     }
 
-    pub(crate) fn start_with(&self, mut on_reading: impl FnMut(&Value) + Send + 'static) {
+    pub(crate) fn start_with(
+        &self,
+        mut on_reading: impl FnMut(&Value, Option<&Value>) + Send + 'static,
+    ) {
         let feed = self.clone();
         std::thread::spawn(move || {
             while !feed.stopped.load(Ordering::Relaxed) {
                 let next_poll = std::time::Instant::now() + POLL_INTERVAL;
                 let reading = feed.connected().ok().flatten();
                 feed.disconnect();
-                if let Some(reading) = reading {
+                if let Some((reading, reset_credits)) = reading {
                     if let Ok(mut latest) = feed.latest.lock() {
                         *latest = Some(reading.clone());
                     }
                     if !feed.stopped.load(Ordering::Relaxed) {
-                        on_reading(&reading);
+                        on_reading(&reading, reset_credits.as_ref());
                     }
                 }
                 while let Some(left) = next_poll.checked_duration_since(std::time::Instant::now()) {
@@ -101,7 +104,7 @@ impl Feed {
             }
         });
     }
-    fn connected(&self) -> Result<Option<Value>, ()> {
+    fn connected(&self) -> Result<Option<(Value, Option<Value>)>, ()> {
         let exe = executable().ok_or(())?;
         let mut cmd = Command::new(exe);
         cmd.arg("app-server")
@@ -136,14 +139,16 @@ impl Feed {
             json!({"clientInfo":{"name":"qufu_codex_dashboard","title":"Qufu Codex Dashboard","version":env!("CARGO_PKG_VERSION")}}),
         )?;
         writeln!(input, "{}", json!({"method":"initialized","params":{}})).map_err(|_| ())?;
-        let result = request(&mut input, &rx, 2, "account/rateLimits/read", json!({}))?;
+        let mut result = request(&mut input, &rx, 2, "account/rateLimits/read", json!({}))?;
         let value = scoped_snapshot(&result).ok_or(())?;
         if value["primary"]["used_percent"].is_number()
             || value["secondary"]["used_percent"].is_number()
         {
-            return Ok(Some(
+            let reset_credits = result.get_mut("rateLimitResetCredits").map(Value::take);
+            return Ok(Some((
                 json!({"at":chrono::Utc::now().timestamp(),"value":value,"source":"Codex account/rateLimits/read","stale":false}),
-            ));
+                reset_credits,
+            )));
         }
         Ok(None)
     }

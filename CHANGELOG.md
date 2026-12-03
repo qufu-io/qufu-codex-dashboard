@@ -2,6 +2,14 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.1 — 2026-12-03
+
+- Alert on confirmed scheduled quota resets, full replenishments, and gains above one percentage point.
+- Alert when a banked reset arrives and when Codex reports redemption or the refreshed allowance becomes visible.
+- Queue successive chimes while the dashboard runs in the tray.
+
+See [bilingual release notes](docs/CHANGES-1.2.1.md).
+
 ## 1.2.0 — 2026-12-02
 
 - Start monitoring in the Windows tray at sign-in after installation. Quit closes the windows and leaves the monitor running. Stop monitoring and exit ends the process.
