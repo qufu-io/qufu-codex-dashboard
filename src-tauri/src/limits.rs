@@ -1681,7 +1681,8 @@ impl Estimator {
             UNION SELECT CAST(substr(low,22) AS INTEGER) FROM limits
             UNION SELECT CAST(substr(high,22) AS INTEGER) FROM limits
           ) SELECT p.at,p.reset,p.percent,p.plan,p.limit_id,p.epoch
-          FROM times t JOIN account_points p ON p.at=t.at AND p.minutes=?1 AND p.scope=?2 ORDER BY p.at").map_err(|e|e.to_string())?;
+          FROM times t CROSS JOIN account_points p INDEXED BY chart_source_points
+          ON p.at=t.at AND p.minutes=?1 AND p.scope=?2 ORDER BY p.at").map_err(|e|e.to_string())?;
         let rows=q.query_map(params![minutes,scope],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"reset":r.get::<_,i64>(1)?,"percent":r.get::<_,f64>(2)?,"plan":r.get::<_,String>(3)?,"limitId":r.get::<_,String>(4)?,"epoch":r.get::<_,i64>(5)?}))).map_err(|e|e.to_string())?;
         let points = rows
             .collect::<Result<Vec<_>, _>>()
