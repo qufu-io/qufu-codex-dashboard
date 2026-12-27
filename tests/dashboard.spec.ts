@@ -563,7 +563,7 @@ test('weekly history offers only raw tokens, API dollars and official percent',a
   (window as any).__QUFU_HISTORY__={metric:'week',selected:null,language:'en',theme:'dark'};
   const points=[{at:100,percent:35,reset:900,plan:'pro',limitId:'codex'}];
   const fits=[{...points[0],reliability:'validated',identifiable:true,rawCapacity:7e8,capacity:5e8}];
-  const solFits=[{...points[0],reliability:'learning',apiUsdCapacity:1200.25,intervals:4,observedIntervals:23}];
+  const solFits=[{...points[0],reliability:'unstable',usdProvisional:true,apiUsdCapacity:1200.25,intervals:4,observedIntervals:23}];
   (window as any).__TAURI_INTERNALS__={invoke:async()=>({fits,points,solFits})};
  });
  await page.goto('http://127.0.0.1:5173/?history=1');
@@ -572,6 +572,21 @@ test('weekly history offers only raw tokens, API dollars and official percent',a
  await page.locator('.history-mark').focus();await expect(page.locator('#historyDetail')).toContainText('1200.25 $');
  await page.locator('#historyView').selectOption('raw');await expect(page.locator('.history-mark')).toHaveCount(1);
  await page.locator('#historyView').selectOption('percent');await page.locator('.history-mark').focus();await expect(page.locator('#historyDetail')).toContainText('%35');
+});
+
+test('weekly dollar projection labels an unstable fit without hiding the amount',async({page})=>{
+ await page.evaluate(()=>{
+  const base=(window as any).__TAURI_INTERNALS__.invoke;
+  (window as any).__TAURI_INTERNALS__.invoke=async(cmd:string,args:any)=>{
+   const v=await base(cmd,args);
+   if(cmd==='snapshot')v.quota.value.secondary.token_estimate={intervals:10,resets:3,reliability:'unstable',solEquivalent:{used:null,capacity:null,apiUsdUsed:60,apiUsdCapacity:100,intervals:7,observedIntervals:10,reliability:'unstable',usdProvisional:true}};
+   return v;
+  };
+ });
+ await page.locator('#refresh').click();
+ await expect(page.locator('#week .quota-value')).toHaveText('≈ 60.00$ / 100.00$');
+ await expect(page.locator('#week .quota-confidence')).toHaveText('Low confidence');
+ await fitWindow(page);
 });
 
 for(const language of ['en','tr']) test(`weekly API dollars default and token switch persist ${language}`,async({page})=>{

@@ -130,14 +130,22 @@ fn attach_estimates(value: &mut Value, estimates: &Value) {
 }
 #[tauri::command]
 async fn history(
-    estimator: State<'_, Mutex<limits::Estimator>>,
+    app: tauri::AppHandle,
+    feed: State<'_, quota::Feed>,
     metric: String,
     selected: Option<String>,
 ) -> Result<Value, String> {
-    estimator
-        .lock()
-        .map_err(|e| e.to_string())?
-        .history(&metric, selected.as_deref())
+    let directory = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let snapshot = feed.snapshot();
+    let scope = snapshot
+        .as_ref()
+        .and_then(|quota| quota["value"]["account_key"].as_str())
+        .map(str::to_owned);
+    tauri::async_runtime::spawn_blocking(move || {
+        limits::Estimator::read_history(&directory, scope.as_deref(), &metric, selected.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn open_history_window(
