@@ -36,9 +36,10 @@ ${t('Fit zamanında kaydedilen durum; yeniden doğrulanmadı.')}`;
   let records:RecordValue[];
   if(quota){
    const source=view==='percent'?data.points:config.metric==='week'&&view==='usd'?data.solFits:data.fits;
-   records=(source??[]).map((p:RecordValue)=>({...p,x:p.at,y:view==='percent'?p.percent:!['unstable','insufficient'].includes(p.reliability)&&((config.metric==='week'&&view==='usd')||['validated','limited'].includes(p.reliability)&&p.identifiable)?(view==='usd'?p.apiUsdCapacity:p.rawCapacity):null}));
+   const weeklyUsd=config.metric==='week'&&view==='usd';
+   records=(source??[]).map((p:RecordValue)=>({...p,x:p.at,y:view==='percent'?p.percent:weeklyUsd?p.apiUsdCapacity:['validated','limited'].includes(p.reliability)&&p.identifiable?(view==='usd'?p.apiUsdCapacity:p.rawCapacity):null}));
   } else records=(data as RecordValue[]).filter(p=>p.status==='completed').map((p,i)=>({...p,sequence:i+1,x:i+1,y:context?p.context?.percent:view==='usd'?p.usd:p.rawTotal}));
-  if(!records.some(p=>typeof p.y==='number'&&Number.isFinite(p.y))){plot.innerHTML=`<p class="empty">${t(quota&&view!=='percent'?'Güvenilir kapasite geçmişi için yeterli gözlem yok.':'Bu grafik için ölçüm yok.')}</p>`;return;}
+  if(!records.some(p=>typeof p.y==='number'&&Number.isFinite(p.y))){plot.innerHTML=`<p class="empty">${t(quota&&data.preparing&&view!=='percent'?'Geçmiş ilk kez hazırlanıyor…':quota&&view!=='percent'?'Güvenilir kapasite geçmişi için yeterli gözlem yok.':'Bu grafik için ölçüm yok.')}</p>`;return;}
   // Large histories retain actual extrema/endpoints; this only reduces drawing, never stored measurements.
   if(records.length>400){const step=Math.ceil(records.length/160),reduced:RecordValue[]=[];for(let i=0;i<records.length;i+=step){const bucket=records.slice(i,i+step);const valid=bucket.filter(p=>typeof p.y==='number');const selected=new Set([bucket[0],bucket[bucket.length-1],...valid.sort((a,b)=>a.y-b.y).filter((_,j,a)=>j===0||j===a.length-1),...bucket.filter(p=>p.y==null)].filter(Boolean));reduced.push(...bucket.filter(p=>selected.has(p)));}records=reduced;}
   const values=records.filter(p=>typeof p.y==='number'&&Number.isFinite(p.y)),max=Math.max(...values.map(p=>p.y),view==='usd'?0.000001:1),first=records[0].x,last=records[records.length-1].x;
@@ -60,7 +61,14 @@ ${t('Fit zamanında kaydedilen durum; yeniden doğrulanmadı.')}`;
   const display=(e:Event)=>{const target=(e.target as Element).closest('[data-point]');if(!target)return;const p=records[Number(target.getAttribute('data-point'))];document.getElementById('historyDetail')!.textContent=detail(p);};
   plot.onpointerover=display;plot.addEventListener('focusin',display);plot.onclick=display;
  }
- async function load(){const n=++generation;problem=false;data=null;render();try{const result=await invoke('history',{metric:config.metric,selected:config.selected});if(n===generation)data=result;}catch{if(n===generation)problem=true;}if(n===generation)render();}
+ async function load(refresh=false){
+  const n=++generation;problem=false;
+  if(!refresh){data=null;render();}
+  try{const result=await invoke('history',{metric:config.metric,selected:config.selected});if(n===generation)data=result;}catch{if(n===generation)problem=true;}
+  if(n!==generation)return;
+  render();
+  if(!problem&&data?.preparing)setTimeout(()=>{if(n===generation)void load(true);},2000);
+ }
  window.addEventListener('history-config',e=>{config=(e as CustomEvent<Config>).detail;view=config.metric==='week'?'usd':'raw';void load();});
  document.addEventListener('keydown',e=>{if(e.key==='Escape')void invoke('close_history');});
  await load();

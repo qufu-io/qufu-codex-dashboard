@@ -532,18 +532,21 @@ fn account_estimate(samples: &[Sample], points: &[Point], quota: &Value, key: &s
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SolBasis {
+    #[cfg(test)]
     Strict,
     Review54,
 }
 impl SolBasis {
     fn id(self) -> &'static str {
         match self {
+            #[cfg(test)]
             Self::Strict => "sol-6.2-api-short-v1",
             Self::Review54 => "sol-6.2-api-short-review54-scalar-v1",
         }
     }
     fn review_proxy(self) -> Option<&'static str> {
         match self {
+            #[cfg(test)]
             Self::Strict => None,
             Self::Review54 => Some("gpt-5.4"),
         }
@@ -610,6 +613,7 @@ fn sol_fit(rows: &[Interval], observed: usize, at: i64, percent: f64, basis: Sol
     }
     let refs = rows.iter().collect::<Vec<_>>();
     let (model, (typical, p90, count)) = match basis {
+        #[cfg(test)]
         SolBasis::Strict => {
             let m = fit(&refs);
             let metrics = validation(rows, m.regression);
@@ -629,14 +633,13 @@ fn sol_fit(rows: &[Interval], observed: usize, at: i64, percent: f64, basis: Sol
     if model.regression {
         result["method"] = json!("robust-ridge-independent");
     }
-    if typical.is_some_and(|v| v > 35.) || p90.is_some_and(|v| v > 100.) {
-        result["reliability"] = json!("unstable");
-        return result;
-    }
+    let unstable = typical.is_some_and(|v| v > 35.) || p90.is_some_and(|v| v > 100.);
     let capacity = 100. * 100_000. / model.common[0];
     if capacity.is_finite() && (1. ..=1e13).contains(&capacity) {
-        result["capacity"] = json!(capacity);
-        result["used"] = json!(capacity * percent / 100.);
+        if !unstable {
+            result["capacity"] = json!(capacity);
+            result["used"] = json!(capacity * percent / 100.);
+        }
         let mix = rows.iter().fold([0.; 3], |mut sum, r| {
             for j in 0..3 {
                 sum[j] += r.x[j];
@@ -652,10 +655,12 @@ fn sol_fit(rows: &[Interval], observed: usize, at: i64, percent: f64, basis: Sol
                 let usd_capacity = raw * usd / mix.iter().sum::<f64>();
                 result["apiUsdCapacity"] = json!(usd_capacity);
                 result["apiUsdUsed"] = json!(usd_capacity * percent / 100.);
+                result["usdProvisional"] = json!(unstable);
             }
         }
         result["reliability"] = json!(if count < 8
             || match basis {
+                #[cfg(test)]
                 SolBasis::Strict => !model.regression,
                 SolBasis::Review54 => !enough_cohorts,
             } {
@@ -666,6 +671,9 @@ fn sol_fit(rows: &[Interval], observed: usize, at: i64, percent: f64, basis: Sol
         } else {
             "validated"
         });
+    }
+    if unstable {
+        result["reliability"] = json!("unstable");
     }
     result
 }
@@ -907,7 +915,11 @@ impl Store {
         }
         c.execute_batch("CREATE TABLE IF NOT EXISTS account_ticks(at INTEGER NOT NULL,scope TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(at,scope));
             CREATE TABLE IF NOT EXISTS account_points(at INTEGER NOT NULL,minutes INTEGER NOT NULL,reset INTEGER NOT NULL,percent REAL NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,scope TEXT NOT NULL,epoch INTEGER NOT NULL,PRIMARY KEY(at,minutes,reset,scope,limit_id));
-            CREATE TABLE IF NOT EXISTS account_calibrations(at INTEGER NOT NULL,minutes INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,data TEXT NOT NULL,scope TEXT NOT NULL,PRIMARY KEY(at,minutes,plan,limit_id,scope));").map_err(|e|e.to_string())?;
+            CREATE TABLE IF NOT EXISTS account_calibrations(at INTEGER NOT NULL,minutes INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,data TEXT NOT NULL,scope TEXT NOT NULL,PRIMARY KEY(at,minutes,plan,limit_id,scope));
+            CREATE INDEX IF NOT EXISTS chart_source_calibrations ON account_calibrations(scope,minutes,at);
+            CREATE INDEX IF NOT EXISTS chart_source_points ON account_points(scope,minutes,at);
+            CREATE TABLE IF NOT EXISTS chart_accounts(scope TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS chart_daily(scope TEXT NOT NULL,minutes INTEGER NOT NULL,day INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,at INTEGER NOT NULL,fit TEXT NOT NULL,sol TEXT,PRIMARY KEY(scope,minutes,day,plan,limit_id));").map_err(|e|e.to_string())?;
         Ok(Self { connection: c })
     }
     fn point(&self, at: i64, q: &Value) -> Result<(), String> {
@@ -1107,11 +1119,12 @@ impl Store {
             r.window_samples.clear();
             r.quota_history.clear();
         }
-        let data = self.load(unreadable)?;
-        self.save_calibration(&data, quota)?;
+        let mut data = self.load(unreadable)?;
+        data.estimates = self.save_calibration(&data, quota)?;
         Ok(data)
     }
-    fn save_calibration(&self, data: &Observations, quota: &Value) -> Result<(), String> {
+    fn save_calibration(&self, data: &Observations, quota: &Value) -> Result<Value, String> {
+        let mut estimates = json!({});
         let plan = quota["value"]["plan_type"].as_str();
         let at = quota["at"].as_i64().unwrap_or(0);
         let scope = quota["value"]["account_key"].as_str().unwrap_or("");
@@ -1122,7 +1135,7 @@ impl Store {
                 let mut v = if scope.is_empty() {
                     estimate(&data.samples, &data.points, w, plan, at)
                 } else {
-                    account_estimate(&data.samples, &data.points, quota, key)
+                    account_display_estimate(&data.samples, &data.points, quota, key)
                 };
                 if !v.is_object() {
                     continue;
@@ -1150,6 +1163,7 @@ impl Store {
                 if data.unreadable > 0 && v["reliability"] == "validated" {
                     v["reliability"] = json!("limited");
                 }
+                let sol = v.as_object_mut().and_then(|v| v.remove("solEquivalent"));
                 if scope.is_empty() {
                     self.connection.execute(
                         "INSERT OR IGNORE INTO calibration_history VALUES(?1,?2,?3,?4,?5)",
@@ -1175,6 +1189,12 @@ impl Store {
                     )
                 }
                 .map_err(|e| e.to_string())?;
+                if !scope.is_empty() {
+                    if let Some(sol) = sol {
+                        v["solEquivalent"] = sol;
+                    }
+                    estimates[key] = v;
+                }
             }
         }
         for minutes in [300, 10080] {
@@ -1257,7 +1277,7 @@ impl Store {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(())
+        Ok(estimates)
     }
     fn load(&self, unreadable: usize) -> Result<Observations, String> {
         Self::load_connection(&self.connection, unreadable)
@@ -1312,6 +1332,7 @@ impl Store {
             samples,
             points,
             unreadable,
+            estimates: Value::Null,
         })
     }
 }
@@ -1319,6 +1340,169 @@ struct Observations {
     samples: Vec<Sample>,
     points: Vec<Point>,
     unreadable: usize,
+    estimates: Value,
+}
+
+fn store_chart_fit(
+    db: &Connection,
+    scope: &str,
+    minutes: i64,
+    fit: &Value,
+    sol: Option<&Value>,
+) -> rusqlite::Result<()> {
+    let at = fit["at"].as_i64().unwrap_or(0);
+    let plan = fit["plan"].as_str().unwrap_or("");
+    let limit = fit["limitId"].as_str().unwrap_or("");
+    db.execute(
+        "INSERT INTO chart_daily VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(scope,minutes,day,plan,limit_id) DO UPDATE SET
+           at=excluded.at,fit=excluded.fit,sol=excluded.sol WHERE excluded.at>=chart_daily.at",
+        params![
+            scope,
+            minutes,
+            at.div_euclid(86400),
+            plan,
+            limit,
+            at,
+            fit.to_string(),
+            sol.map(Value::to_string)
+        ],
+    )?;
+    Ok(())
+}
+
+fn rebuild_chart_cache(db: &Connection, scope: &str, data: &Observations) -> Result<(), String> {
+    let ready = db
+        .query_row(
+            "SELECT 1 FROM chart_accounts WHERE scope=?1",
+            [scope],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if ready.is_some() {
+        return Ok(());
+    }
+    let mut query = db
+        .prepare(
+            "WITH daily AS (SELECT MAX(at) at,minutes,plan,limit_id FROM account_calibrations
+         WHERE scope=?1 GROUP BY minutes,plan,limit_id,at/86400)
+         SELECT a.at,a.minutes,a.plan,a.limit_id,a.data FROM daily d JOIN account_calibrations a
+         USING(at,minutes,plan,limit_id) WHERE a.scope=?1 ORDER BY a.at",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut saved = Vec::new();
+    let mut weekly = Vec::new();
+    let rows = query
+        .query_map([scope], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (at, minutes, plan, limit, json) = row.map_err(|e| e.to_string())?;
+        let Ok(mut fit) = serde_json::from_str::<Value>(&json) else {
+            continue;
+        };
+        legacy_raw_projection(&mut fit);
+        fit["at"] = json!(at);
+        fit["plan"] = json!(plan);
+        fit["limitId"] = json!(limit);
+        if minutes == 10080 {
+            weekly.push(fit.clone());
+        }
+        saved.push((minutes, fit));
+    }
+    drop(query);
+    let key = |fit: &Value| {
+        (
+            fit["at"].as_i64(),
+            fit["plan"].to_string(),
+            fit["limitId"].to_string(),
+        )
+    };
+    let sol: BTreeMap<_, _> = sol_daily_history(data, scope, &weekly, SolBasis::Review54)
+        .into_iter()
+        .map(|fit| (key(&fit), fit))
+        .collect();
+    let transaction = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (minutes, fit) in saved {
+        store_chart_fit(
+            &transaction,
+            scope,
+            minutes,
+            &fit,
+            if minutes == 10080 {
+                sol.get(&key(&fit))
+            } else {
+                None
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    transaction
+        .execute("INSERT INTO chart_accounts VALUES(?1)", [scope])
+        .map_err(|e| e.to_string())?;
+    transaction.commit().map_err(|e| e.to_string())
+}
+
+struct ScanResult {
+    quota: Value,
+    estimates: Value,
+    samples: usize,
+    points: usize,
+    unreadable: usize,
+    chart_error: Option<String>,
+}
+
+fn update_chart_cache(
+    db: &Connection,
+    quota: &Value,
+    data: &Observations,
+    estimates: &Value,
+) -> Result<(), String> {
+    let Some(scope) = quota["value"]["account_key"]
+        .as_str()
+        .filter(|scope| !scope.is_empty())
+    else {
+        return Ok(());
+    };
+    let at = quota["at"].as_i64().unwrap_or(0);
+    if at <= 0 || quota["stale"].as_bool() != Some(false) {
+        return Ok(());
+    }
+    rebuild_chart_cache(db, scope, data)?;
+    for key in ["primary", "secondary"] {
+        let mut fit = estimates[key].clone();
+        let Some(minutes) = fit["windowMinutes"].as_i64() else {
+            continue;
+        };
+        let sol = fit
+            .as_object_mut()
+            .and_then(|fit| fit.remove("solEquivalent"));
+        fit["at"] = json!(at);
+        fit["plan"] = quota["value"]["plan_type"].clone();
+        fit["limitId"] = quota["value"]["limit_id"].clone();
+        fit["epoch"] = json!(data
+            .points
+            .iter()
+            .rev()
+            .find(|point| point.scope == scope && point.minutes == minutes && point.at <= at)
+            .map(|point| point.epoch));
+        let sol = sol.map(|mut sol| {
+            for key in ["at", "plan", "limitId", "epoch", "reset"] {
+                sol[key] = fit[key].clone();
+            }
+            sol
+        });
+        store_chart_fit(db, scope, minutes, &fit, sol.as_ref()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 enum Job {
     Observe(Value),
@@ -1329,15 +1513,11 @@ pub struct Estimator {
     account_scope: Option<String>,
     observed_snapshot: Option<(i64, Option<String>)>,
     jobs: Sender<Job>,
-    incoming: Receiver<Result<Observations, String>>,
+    incoming: Receiver<Result<ScanResult, String>>,
     scanning: bool,
     last_scan: i64,
-    samples: Vec<Sample>,
-    points: Vec<Point>,
-    calibration_at: i64,
-    cached: Value,
+    latest: Option<ScanResult>,
     error: Option<String>,
-    unreadable: usize,
 }
 impl Default for Estimator {
     fn default() -> Self {
@@ -1375,7 +1555,23 @@ impl Estimator {
                     }
                     Job::Scan(quota) => {
                         let result = match &mut store {
-                            Ok(s) => s.collect(&mut reader, &quota),
+                            Ok(s) => s.collect(&mut reader, &quota).map(|data| {
+                                let chart_error = update_chart_cache(
+                                    &s.connection,
+                                    &quota,
+                                    &data,
+                                    &data.estimates,
+                                )
+                                .err();
+                                ScanResult {
+                                    quota,
+                                    estimates: data.estimates,
+                                    samples: data.samples.len(),
+                                    points: data.points.len(),
+                                    unreadable: data.unreadable,
+                                    chart_error,
+                                }
+                            }),
                             Err(e) => Err(e.clone()),
                         };
                         if outputs.send(result).is_err() {
@@ -1393,30 +1589,37 @@ impl Estimator {
             incoming,
             scanning: false,
             last_scan: 0,
-            samples: Vec::new(),
-            points: Vec::new(),
-            calibration_at: 0,
-            cached: Value::Null,
+            latest: None,
             error: None,
-            unreadable: 0,
         }
     }
-    fn accept(&mut self, result: Result<Observations, String>) {
+    fn accept(&mut self, result: Result<ScanResult, String>) {
         match result {
             Ok(v) => {
-                self.samples = v.samples;
-                self.points = v.points;
-                self.unreadable = v.unreadable;
+                self.latest = Some(v);
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
         }
         self.scanning = false;
-        self.calibration_at = 0;
     }
-    pub fn history(&self, metric: &str, selected: Option<&str>) -> Result<Value, String> {
+    #[cfg(test)]
+    fn history(&self, metric: &str, selected: Option<&str>) -> Result<Value, String> {
+        Self::read_history(
+            &self.directory,
+            self.account_scope.as_deref(),
+            metric,
+            selected,
+        )
+    }
+    pub fn read_history(
+        directory: &Path,
+        scope: Option<&str>,
+        metric: &str,
+        selected: Option<&str>,
+    ) -> Result<Value, String> {
         let c = Connection::open_with_flags(
-            self.directory.join("quota-learning.sqlite3"),
+            directory.join("quota-learning.sqlite3"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .map_err(|e| e.to_string())?;
@@ -1449,52 +1652,50 @@ impl Estimator {
             "week" => 10080,
             _ => return Err("Unknown history metric".into()),
         };
-        let Some(scope) = self.account_scope.as_deref() else {
+        let Some(scope) = scope else {
             return Ok(json!({"fits":[],"points":[],"accountVerified":false}));
         };
-        let mut q=c.prepare("SELECT at,plan,limit_id,data FROM account_calibrations WHERE minutes=?1 AND scope=?2 ORDER BY at").map_err(|e|e.to_string())?;
+        let mut q=c.prepare("SELECT fit,sol FROM chart_daily WHERE minutes=?1 AND scope=?2 ORDER BY at,plan,limit_id").map_err(|e|e.to_string())?;
         let rows = q
             .query_map(params![minutes, scope], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             })
             .map_err(|e| e.to_string())?;
         let mut fits = Vec::new();
+        let mut sol_fits = Vec::new();
         for row in rows {
-            let (at, plan, limit, data) = row.map_err(|e| e.to_string())?;
-            if let Ok(mut v) = serde_json::from_str::<Value>(&data) {
-                legacy_raw_projection(&mut v);
-                v["at"] = json!(at);
-                v["plan"] = json!(plan);
-                v["limitId"] = json!(limit);
+            let (data, sol) = row.map_err(|e| e.to_string())?;
+            if let Ok(v) = serde_json::from_str::<Value>(&data) {
                 fits.push(v);
             }
+            if let Some(sol) = sol.and_then(|data| serde_json::from_str::<Value>(&data).ok()) {
+                sol_fits.push(sol);
+            }
         }
-        let mut q=c.prepare("SELECT at,reset,percent,plan,limit_id,epoch FROM account_points WHERE minutes=?1 AND scope=?2 ORDER BY at").map_err(|e|e.to_string())?;
+        let mut q=c.prepare("WITH limits AS (
+            SELECT MIN(at) first, MAX(at) last, MIN(printf('%020.9f:%020d',percent,at)) low,
+                   MAX(printf('%020.9f:%020d',percent,at)) high
+            FROM account_points WHERE minutes=?1 AND scope=?2 GROUP BY at/3600,plan,limit_id
+          ), times AS (
+            SELECT first at FROM limits UNION SELECT last FROM limits
+            UNION SELECT CAST(substr(low,22) AS INTEGER) FROM limits
+            UNION SELECT CAST(substr(high,22) AS INTEGER) FROM limits
+          ) SELECT p.at,p.reset,p.percent,p.plan,p.limit_id,p.epoch
+          FROM times t JOIN account_points p ON p.at=t.at AND p.minutes=?1 AND p.scope=?2 ORDER BY p.at").map_err(|e|e.to_string())?;
         let rows=q.query_map(params![minutes,scope],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"reset":r.get::<_,i64>(1)?,"percent":r.get::<_,f64>(2)?,"plan":r.get::<_,String>(3)?,"limitId":r.get::<_,String>(4)?,"epoch":r.get::<_,i64>(5)?}))).map_err(|e|e.to_string())?;
         let points = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        drop(q);
-        let (sol_fits, strict_sol_fits) = if minutes == 10080 {
-            Store::load_connection(&c, 0)
-                .map(|data| {
-                    (
-                        sol_daily_history(&data, scope, &fits, SolBasis::Review54),
-                        sol_daily_history(&data, scope, &fits, SolBasis::Strict),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        Ok(
-            json!({"fits":fits,"points":points,"solFits":sol_fits,"strictSolFits":strict_sol_fits,"changeNotice":"Estimated capacity changes; backend quota changes cannot be isolated from usage/model calibration."}),
-        )
+        let preparing = c
+            .query_row(
+                "SELECT 1 FROM chart_accounts WHERE scope=?1",
+                [scope],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .is_none();
+        Ok(json!({"fits":fits,"points":points,"solFits":sol_fits,"preparing":preparing}))
     }
     pub fn update_blocking(&mut self, quota: &Value) -> Value {
         self.update(quota);
@@ -1506,7 +1707,59 @@ impl Estimator {
         self.update(quota)
     }
     pub fn diagnostics(&self, quota: &Value) -> Value {
-        json!({"samples":self.samples.len(),"points":self.points.len(),"unreadable":self.unreadable,"error":self.error,"primary":account_display_estimate(&self.samples,&self.points,quota,"primary"),"secondary":account_display_estimate(&self.samples,&self.points,quota,"secondary")})
+        let estimates = self.display(quota);
+        json!({"samples":self.latest.as_ref().map_or(0, |scan| scan.samples),"points":self.latest.as_ref().map_or(0, |scan| scan.points),"unreadable":self.latest.as_ref().map_or(0, |scan| scan.unreadable),"error":self.error,"chartError":self.latest.as_ref().and_then(|scan| scan.chart_error.as_ref()),"primary":estimates["primary"],"secondary":estimates["secondary"]})
+    }
+    fn display(&self, quota: &Value) -> Value {
+        let Some(scan) = &self.latest else {
+            return Value::Null;
+        };
+        let current = &quota["value"];
+        let previous = &scan.quota["value"];
+        if ["account_key", "limit_id", "plan_type"]
+            .iter()
+            .any(|key| current[*key] != previous[*key])
+        {
+            return Value::Null;
+        }
+        let mut display = json!({});
+        for key in ["primary", "secondary"] {
+            let window = &current[key];
+            let Some(percent) = window["used_percent"]
+                .as_f64()
+                .filter(|p| (0. ..=100.).contains(p))
+            else {
+                continue;
+            };
+            let Some(previous_key) = ["primary", "secondary"]
+                .into_iter()
+                .find(|old| previous[*old]["window_minutes"] == window["window_minutes"])
+            else {
+                continue;
+            };
+            let mut estimate = scan.estimates[previous_key].clone();
+            if !estimate.is_object() {
+                continue;
+            }
+            for (capacity, used) in [
+                ("capacity", "used"),
+                ("rawCapacity", "rawUsed"),
+                ("apiUsdCapacity", "apiUsdUsed"),
+            ] {
+                if let Some(value) = estimate[capacity].as_f64() {
+                    estimate[used] = json!(value * percent / 100.);
+                }
+                if let Some(value) = estimate["solEquivalent"][capacity].as_f64() {
+                    estimate["solEquivalent"][used] = json!(value * percent / 100.);
+                }
+            }
+            estimate["percent"] = json!(percent);
+            if previous[previous_key]["resets_at"] != window["resets_at"] {
+                estimate["localTokens"] = Value::Null;
+            }
+            display[key] = estimate;
+        }
+        display
     }
     pub fn update(&mut self, quota: &Value) -> Value {
         let account_changed =
@@ -1530,36 +1783,107 @@ impl Estimator {
             self.last_scan = now;
             self.scanning = self.jobs.send(Job::Scan(quota.clone())).is_ok();
         }
-        if now - self.calibration_at >= 30
-            || self.cached["quotaAt"] != quota["at"]
-            || self.cached["accountScope"] != quota["value"]["account_key"]
-        {
-            self.calibration_at = now;
-            self.cached = json!({"quotaAt":quota["at"],"accountScope":quota["value"]["account_key"],"primary":account_display_estimate(&self.samples,&self.points,quota,"primary"),"secondary":account_display_estimate(&self.samples,&self.points,quota,"secondary")});
-            for key in ["primary", "secondary"] {
-                if self.cached[key].is_object() {
-                    self.cached[key]["localComplete"] = json!(false);
-                    if self.cached[key]["reliability"] == "validated"
-                        && (self.unreadable > 0
-                            || self.cached[key]["medianErrorPercent"]
-                                .as_f64()
-                                .is_some_and(|v| v > 20.)
-                            || self.cached[key]["p90ErrorPercent"]
-                                .as_f64()
-                                .is_some_and(|v| v > 50.))
-                    {
-                        self.cached[key]["reliability"] = json!("limited");
-                    }
-                }
-            }
-        }
-        self.cached.clone()
+        self.display(quota)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chart_cache_imports_once_then_upserts_only_the_current_day() {
+        let directory = std::env::temp_dir().join(format!(
+            "qufu-chart-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let store = Store::open(&directory.join("quota-learning.sqlite3")).unwrap();
+        let db = &store.connection;
+        let observations = Observations {
+            samples: vec![],
+            points: vec![],
+            unreadable: 0,
+            estimates: Value::Null,
+        };
+        for at in [10, 20, 90000] {
+            let raw = json!({"windowMinutes":10080,"reset":604800,"percent":15});
+            db.execute(
+                "INSERT INTO account_calibrations VALUES(?1,10080,'pro','codex',?2,'a')",
+                params![at, raw.to_string()],
+            )
+            .unwrap();
+        }
+        rebuild_chart_cache(db, "a", &observations).unwrap();
+        let started = Estimator::read_history(&directory, Some("a"), "week", None).unwrap();
+        assert_eq!(started["fits"].as_array().unwrap().len(), 2);
+        assert_eq!(started["fits"][0]["at"], 20);
+        for (at, percent) in [(21, 20.), (22, 1.), (23, 80.), (24, 10.)] {
+            db.execute(
+                "INSERT INTO account_points VALUES(?1,10080,604800,?2,'pro','codex','a',1)",
+                params![at, percent],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO account_calibrations VALUES(180000,10080,'pro','codex','{}','a')",
+            [],
+        )
+        .unwrap();
+        rebuild_chart_cache(db, "a", &observations).unwrap();
+        let current = json!({"at":90010,"plan":"pro","limitId":"codex","percent":60});
+        let sol = json!({"at":90010,"apiUsdCapacity":250.,"reliability":"unstable"});
+        store_chart_fit(db, "a", 10080, &current, Some(&sol)).unwrap();
+        let changed = Estimator::read_history(&directory, Some("a"), "week", None).unwrap();
+        assert_eq!(changed["fits"].as_array().unwrap().len(), 2);
+        assert_eq!(changed["fits"][0], started["fits"][0]);
+        assert_eq!(changed["fits"][1]["at"], 90010);
+        assert_eq!(changed["solFits"][1]["apiUsdCapacity"], 250.);
+        assert_eq!(
+            changed["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["percent"].as_f64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![20., 1., 80., 10.]
+        );
+        assert_eq!(
+            Estimator::read_history(&directory, Some("b"), "week", None).unwrap()["fits"],
+            json!([])
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unstable_weekly_fit_retains_only_the_provisional_dollar_projection() {
+        let rows: Vec<_> = (0..24)
+            .map(|i| {
+                let cohort = i / 6;
+                let at = (cohort + 1) * 10000 + i * 100;
+                Interval {
+                    at,
+                    start: at - 60,
+                    reset: (cohort + 2) * 10000,
+                    x: [300., 100., 50.],
+                    groups: BTreeMap::from([(
+                        "gpt-6.2-sol|standard|medium".into(),
+                        [300., 100., 50.],
+                    )]),
+                    percent: if cohort % 2 == 0 { 3. } else { 30. },
+                    weight: 1.,
+                }
+            })
+            .collect();
+        let fit = sol_fit(&rows, rows.len(), 50000, 60., SolBasis::Review54);
+        assert_eq!(fit["reliability"], "unstable");
+        assert!(fit["capacity"].is_null());
+        assert_eq!(fit["usdProvisional"], true);
+        let capacity = fit["apiUsdCapacity"].as_f64().unwrap();
+        assert!(capacity > 0.);
+        assert!((fit["apiUsdUsed"].as_f64().unwrap() / capacity - 0.6).abs() < 1e-9);
+    }
+
     #[test]
     fn sol_basis_excludes_partial_intervals_and_replays_without_future_evidence() {
         let point = |at, groups: BTreeMap<String, [f64; 3]>| Interval {
@@ -1751,12 +2075,8 @@ mod tests {
             incoming,
             scanning: true,
             last_scan: 0,
-            samples: vec![],
-            points: vec![],
-            calibration_at: 0,
-            cached: Value::Null,
+            latest: None,
             error: None,
-            unreadable: 0,
         };
         for (at, scope) in [(1, Some("a")), (31, Some("b")), (61, None), (91, Some("a"))] {
             estimator.update(&json!({"at":at,"stale":false,"value":{"account_key":scope}}));
@@ -1853,6 +2173,7 @@ mod tests {
                     samples,
                     points: data.points,
                     unreadable: 0,
+                    estimates: Value::Null,
                 },
                 &quota("a", 400, 25.),
             )
@@ -1893,6 +2214,7 @@ mod tests {
             samples,
             points,
             unreadable: 0,
+            estimates: Value::Null,
         };
         let store = Store::open(&path).unwrap();
         let legacy = json!({"capacity":1000000.,"weeklyRatio":0.15});

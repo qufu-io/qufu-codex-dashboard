@@ -2,6 +2,13 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.2 — 2026-12-27
+
+- Cache daily quota projections and load charts independently of the live dashboard.
+- Show provisional API-dollar estimates with a low-confidence label when the weekly fit has high error.
+
+See [bilingual release notes](docs/CHANGES-1.2.2.md).
+
 ## 1.2.1 — 2026-12-03
 
 - Alert on confirmed scheduled quota resets, full replenishments, and gains above one percentage point.

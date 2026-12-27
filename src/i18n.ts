@@ -38,6 +38,9 @@ const en: Record<string, string> = {
   'Token tüketimi ve limit yüzdesi değişiminden öğrenilen efektif kapasite; resmi token kotası değildir.':'Effective capacity learned from token usage and limit-percentage changes; not an official token quota.',
   'Ayrılmış pencerelerde doğrulandı':'Validated on held-out windows','Tutarsız gözlemler; kapasite gösterilmiyor':'Inconsistent observations; capacity is unavailable',
   'Kalibrasyon öğreniliyor; yeterli bağımsız doğrulama yok.':'Calibration is learning; independent validation is insufficient.',
+  'Dolar tahmini düşük güvenilirlikte.':'The dollar estimate has low confidence.',
+  'Düşük güven':'Low confidence',
+  'Geçmiş ilk kez hazırlanıyor…':'Preparing history for first use…',
   'Güvenilir kalibrasyon için yeterli yerel veri yok.':'Insufficient local data for reliable calibration.',
 
   'Son güncelleme':'Last updated','Limitler güncel olmayabilir':'Limits may be out of date','Az önce':'Just now','Hesap limit verisi bekleniyor':'Waiting for account limit data',
