@@ -533,8 +533,11 @@ fn account_estimate(samples: &[Sample], points: &[Point], quota: &Value, key: &s
 }
 
 fn account_display_estimate(data: &Observations, quota: &Value, key: &str) -> Value {
-    let mut raw = account_estimate(&data.samples, &data.points, quota, key);
-    if raw.is_object() && raw["windowMinutes"] == 10080 {
+    if quota["value"][key]["window_minutes"] != 10080 {
+        return account_estimate(&data.samples, &data.points, quota, key);
+    }
+    let mut raw = Value::Null;
+    {
         let value = &quota["value"];
         if let (Some(scope), Some(plan), Some(limit), Some(at), Some(reset), Some(percent)) = (
             value["account_key"].as_str(),
@@ -544,8 +547,17 @@ fn account_display_estimate(data: &Observations, quota: &Value, key: &str) -> Va
             value[key]["resets_at"].as_i64(),
             value[key]["used_percent"].as_f64(),
         ) {
-            let rows = weekly::observations(&data.calls, &data.points, scope, plan, limit);
-            let projection = weekly::fit(&rows, at, reset, percent);
+            let projection = weekly::current_period(
+                &data.calls,
+                &data.points,
+                scope,
+                plan,
+                limit,
+                at,
+                reset,
+                percent,
+            );
+            raw = json!({"windowMinutes":10080,"reset":reset,"percent":percent,"localTokens":projection["used"]});
             apply_weekly_projection(&mut raw, &projection);
             raw["solEquivalent"] = projection;
         }
@@ -556,7 +568,7 @@ fn account_display_estimate(data: &Observations, quota: &Value, key: &str) -> Va
 fn apply_weekly_projection(fit: &mut Value, projection: &Value) {
     fit["rawCapacity"] = projection["capacity"].clone();
     fit["rawUsed"] = projection["used"].clone();
-    fit["rawCapacityBasis"] = json!("observed-eligible-response-mix-v2");
+    fit["rawCapacityBasis"] = json!(weekly::METHOD);
     fit["calibrationMode"] = json!(weekly::METHOD);
     fit["method"] = json!(weekly::METHOD);
     fit["identifiable"] =
@@ -580,7 +592,6 @@ fn apply_weekly_projection(fit: &mut Value, projection: &Value) {
 }
 
 fn weekly_daily_history(data: &Observations, scope: &str, saved: &[Value]) -> Vec<Value> {
-    let mut cohorts = BTreeMap::new();
     let mut result = Vec::new();
     for point in saved {
         let (Some(plan), Some(limit), Some(at), Some(reset), Some(percent)) = (
@@ -592,10 +603,16 @@ fn weekly_daily_history(data: &Observations, scope: &str, saved: &[Value]) -> Ve
         ) else {
             continue;
         };
-        let rows = cohorts
-            .entry((plan, limit))
-            .or_insert_with(|| weekly::observations(&data.calls, &data.points, scope, plan, limit));
-        let mut value = weekly::fit(rows, at, reset, percent);
+        let mut value = weekly::current_period(
+            &data.calls,
+            &data.points,
+            scope,
+            plan,
+            limit,
+            at,
+            reset,
+            percent,
+        );
         for key in ["at", "plan", "limitId", "reset", "epoch"] {
             value[key] = point[key].clone();
         }
@@ -735,15 +752,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS account_calibrations(at INTEGER NOT NULL,minutes INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,data TEXT NOT NULL,scope TEXT NOT NULL,PRIMARY KEY(at,minutes,plan,limit_id,scope));
             CREATE INDEX IF NOT EXISTS chart_source_calibrations ON account_calibrations(scope,minutes,at);
             CREATE INDEX IF NOT EXISTS chart_source_points ON account_points(scope,minutes,at);
-            CREATE TABLE IF NOT EXISTS chart_accounts_v3(scope TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS chart_daily_v3(scope TEXT NOT NULL,minutes INTEGER NOT NULL,day INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,at INTEGER NOT NULL,fit TEXT NOT NULL,sol TEXT,PRIMARY KEY(scope,minutes,day,plan,limit_id));").map_err(|e|e.to_string())?;
+            CREATE TABLE IF NOT EXISTS chart_accounts_v5(scope TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS chart_daily_v5(scope TEXT NOT NULL,minutes INTEGER NOT NULL,day INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,at INTEGER NOT NULL,fit TEXT NOT NULL,sol TEXT,PRIMARY KEY(scope,minutes,day,plan,limit_id));").map_err(|e|e.to_string())?;
         weekly::migrate(&c).map_err(|e| e.to_string())?;
-        c.execute_batch("CREATE TRIGGER IF NOT EXISTS chart_late_evidence_v3 AFTER INSERT ON response_evidence_v2
-            WHEN EXISTS(SELECT 1 FROM chart_accounts_v3) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v3)
-            BEGIN DELETE FROM chart_accounts_v3 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;
-            CREATE TRIGGER IF NOT EXISTS chart_corrected_evidence_v3 AFTER UPDATE OF complete,eligible,model_source ON response_evidence_v2
-            WHEN EXISTS(SELECT 1 FROM chart_accounts_v3) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v3)
-            BEGIN DELETE FROM chart_accounts_v3 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;").map_err(|e|e.to_string())?;
+        c.execute_batch("CREATE TRIGGER IF NOT EXISTS chart_late_evidence_v5 AFTER INSERT ON response_evidence_v2
+            WHEN EXISTS(SELECT 1 FROM chart_accounts_v5) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v5)
+            BEGIN DELETE FROM chart_accounts_v5 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;
+            CREATE TRIGGER IF NOT EXISTS chart_corrected_evidence_v5 AFTER UPDATE OF complete,eligible,model_source ON response_evidence_v2
+            WHEN EXISTS(SELECT 1 FROM chart_accounts_v5) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v5)
+            BEGIN DELETE FROM chart_accounts_v5 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;").map_err(|e|e.to_string())?;
         Ok(Self { connection: c })
     }
     fn point(&self, at: i64, q: &Value) -> Result<(), String> {
@@ -837,6 +854,11 @@ impl Store {
     ) -> Result<Observations, String> {
         let threads = reader.ledger_catalog()?;
         let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
+        if weekly::recover_guardians(&transaction, &threads).map_err(|e| e.to_string())? {
+            transaction
+                .execute("DELETE FROM chart_accounts_v5", [])
+                .map_err(|e| e.to_string())?;
+        }
         let mut historical = Vec::new();
         let mut unreadable = 0;
         for thread in threads {
@@ -1197,6 +1219,7 @@ pub fn replay_weekly_backup(path: &Path, cutoff: i64) -> Result<Value, String> {
     let (scope,plan,limit,reset,percent,at):(String,String,String,i64,f64,i64)=db.query_row("SELECT scope,plan,limit_id,reset,percent,at FROM frozen.account_points WHERE minutes=10080 AND at<=?1 ORDER BY at DESC LIMIT 1",[cutoff],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|e.to_string())?;
     let mut reader = data::Reader::new();
     let threads = reader.ledger_catalog()?;
+    weekly::recover_guardians(&db, &threads).map_err(|e| e.to_string())?;
     let thread_count = threads.len();
     let mut missing = 0;
     for thread in threads {
@@ -1213,16 +1236,26 @@ pub fn replay_weekly_backup(path: &Path, cutoff: i64) -> Result<Value, String> {
     }
     let data = Store::load_connection(&db, missing)?;
     let rows = weekly::observations(&data.calls, &data.points, &scope, &plan, &limit);
-    let estimate = weekly::fit(&rows, at, reset, percent);
+    let mut estimate = weekly::current_period(
+        &data.calls,
+        &data.points,
+        &scope,
+        &plan,
+        &limit,
+        at,
+        reset,
+        percent,
+    );
+    estimate["historicalComparison"] = weekly::fit(&rows, at, reset, percent);
     let mut dated_estimate = estimate.clone();
     dated_estimate["at"] = json!(at);
     dated_estimate["plan"] = json!(plan);
     db.execute_batch(
-        "CREATE TEMP TABLE chart_daily_v3(at INTEGER,minutes INTEGER,scope TEXT,sol TEXT)",
+        "CREATE TEMP TABLE chart_daily_v5(at INTEGER,minutes INTEGER,scope TEXT,sol TEXT)",
     )
     .map_err(|e| e.to_string())?;
     db.execute(
-        "INSERT INTO temp.chart_daily_v3 VALUES(?1,10080,?2,?3)",
+        "INSERT INTO temp.chart_daily_v5 VALUES(?1,10080,?2,?3)",
         params![at, scope, dated_estimate.to_string()],
     )
     .map_err(|e| e.to_string())?;
@@ -1259,9 +1292,9 @@ fn store_chart_fit(
     let plan = fit["plan"].as_str().unwrap_or("");
     let limit = fit["limitId"].as_str().unwrap_or("");
     db.execute(
-        "INSERT INTO chart_daily_v3 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO chart_daily_v5 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(scope,minutes,day,plan,limit_id) DO UPDATE SET
-           at=excluded.at,fit=excluded.fit,sol=excluded.sol WHERE excluded.at>=chart_daily_v3.at",
+           at=excluded.at,fit=excluded.fit,sol=excluded.sol WHERE excluded.at>=chart_daily_v5.at",
         params![
             scope,
             minutes,
@@ -1279,7 +1312,7 @@ fn store_chart_fit(
 fn rebuild_chart_cache(db: &Connection, scope: &str, data: &Observations) -> Result<(), String> {
     let ready = db
         .query_row(
-            "SELECT 1 FROM chart_accounts_v3 WHERE scope=?1",
+            "SELECT 1 FROM chart_accounts_v5 WHERE scope=?1",
             [scope],
             |_| Ok(()),
         )
@@ -1345,7 +1378,7 @@ fn rebuild_chart_cache(db: &Connection, scope: &str, data: &Observations) -> Res
             .map_err(|e| e.to_string())?;
     }
     transaction
-        .execute("INSERT INTO chart_accounts_v3 VALUES(?1)", [scope])
+        .execute("INSERT INTO chart_accounts_v5 VALUES(?1)", [scope])
         .map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())
 }
@@ -1554,7 +1587,7 @@ impl Estimator {
         let Some(scope) = scope else {
             return Ok(json!({"fits":[],"points":[],"accountVerified":false}));
         };
-        let mut q=c.prepare("SELECT fit,sol FROM chart_daily_v3 WHERE minutes=?1 AND scope=?2 ORDER BY at,plan,limit_id").map_err(|e|e.to_string())?;
+        let mut q=c.prepare("SELECT fit,sol FROM chart_daily_v5 WHERE minutes=?1 AND scope=?2 ORDER BY at,plan,limit_id").map_err(|e|e.to_string())?;
         let rows = q
             .query_map(params![minutes, scope], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -1592,7 +1625,7 @@ impl Estimator {
             .map_err(|e| e.to_string())?;
         let preparing = c
             .query_row(
-                "SELECT 1 FROM chart_accounts_v3 WHERE scope=?1",
+                "SELECT 1 FROM chart_accounts_v5 WHERE scope=?1",
                 [scope],
                 |_| Ok(()),
             )
@@ -1645,15 +1678,13 @@ impl Estimator {
             if !estimate.is_object() {
                 continue;
             }
-            if window["window_minutes"] == 10080
-                && (window["resets_at"] != previous[previous_key]["resets_at"]
-                    || percent >= 100.
-                    || previous[previous_key]["used_percent"]
-                        .as_f64()
-                        .is_some_and(|old| percent < old || percent - old >= 5.))
-            {
-                apply_weekly_projection(&mut estimate, &json!({"reliability":"insufficient"}));
-                estimate["solEquivalent"] = Value::Null;
+            if window["window_minutes"] == 10080 {
+                if window["resets_at"] == previous[previous_key]["resets_at"]
+                    && previous[previous_key]["used_percent"].as_f64() == Some(percent)
+                {
+                    display[key] = estimate;
+                }
+                continue;
             }
             for (capacity, used) in [
                 ("capacity", "used"),

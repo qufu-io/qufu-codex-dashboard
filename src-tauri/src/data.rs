@@ -256,7 +256,7 @@ fn parent_id(value: &Value) -> Option<String> {
 fn is_main_source(source: &str) -> bool {
     matches!(source, "vscode" | "cli" | "appServer" | "app-server")
 }
-fn role_from_source(source: &Value) -> &'static str {
+pub(crate) fn role_from_source(source: &Value) -> &'static str {
     if source.pointer("/subagent/other").and_then(Value::as_str) == Some("guardian") {
         "safety_review"
     } else if source["subagent"] == "review" {
