@@ -494,6 +494,11 @@ fn tariff_at<'a>(
                 .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
                 .find_map(|(_, changes)| changes.get(&k));
             let rate = match prior {
+                Some(None) if !quota_catalog().rates.contains_key(&k) => book
+                    .revisions
+                    .values()
+                    .find_map(|changes| changes.get(&k).and_then(Option::as_ref))
+                    .unwrap_or(current),
                 Some(before) => before.as_ref()?,
                 None => current,
             };
@@ -631,8 +636,25 @@ pub fn response_quote(
         }
         TariffBasis::Fixed => {
             let tier = pricing_tier_at(model, tier, FIXED_TARIFF_AT);
-            quote_in_at(
+            let frozen = quote_in_at(
                 quota_catalog(),
+                model,
+                &tier,
+                usage,
+                long,
+                FIXED_TARIFF_AT,
+                false,
+            );
+            if frozen.usd.is_some()
+                || quota_catalog()
+                    .rates
+                    .contains_key(&key(&normalize_model(model), &tier, false))
+            {
+                return frozen;
+            }
+            // For models launched after the bundle, anchor to the first observed exact tariff.
+            quote_in_at(
+                &state().read().unwrap().catalog,
                 model,
                 &tier,
                 usage,
@@ -766,9 +788,11 @@ pub fn load_cached_tariff(path: &std::path::Path) -> bool {
 pub fn start(directory: std::path::PathBuf) {
     load_cached_tariff(&directory.join("prices.json"));
     state().write().unwrap().checking = true;
-    std::thread::spawn(move || {
-        let _ = refresh(&directory);
+    std::thread::spawn(move || loop {
+        let ok = refresh(&directory).is_ok();
         state().write().unwrap().checking = false;
+        std::thread::sleep(Duration::from_secs(if ok { 6 * 3600 } else { 1800 }));
+        state().write().unwrap().checking = true;
     });
 }
 
@@ -914,6 +938,37 @@ mod tests {
             (q.usd.unwrap() - (40. * 8. + 40. * 0.4 + 5. * 10. + 5. * 20. + 20. * 40.) / 1e6).abs()
                 < 1e-12
         );
+    }
+
+    #[test]
+    fn newly_listed_model_uses_its_first_price_for_prelisting_estimates() {
+        let mut book = Catalog::default();
+        let model = "gpt-6.4-astra";
+        let usage = Usage {
+            input: 1_000_000,
+            total: 1_000_000,
+            ..Default::default()
+        };
+        let quoted = |c: &Catalog, at| quote_in_at(c, model, "standard", &usage, false, at, false);
+        assert!(quoted(&book, 100).usd.is_none());
+        for (date, price) in [(200, 8.), (300, 12.)] {
+            let mut update = Catalog {
+                updated_at: date,
+                ..Default::default()
+            };
+            update.rates.insert(
+                key(model, "standard", false),
+                Rate {
+                    input: price,
+                    ..Default::default()
+                },
+            );
+            book = merge(book, update);
+        }
+        assert_eq!(quoted(&book, 100).usd, Some(8.));
+        assert!(quoted(&book, 100).approximate);
+        assert_eq!(quoted(&book, 250).usd, Some(8.));
+        assert_eq!(quoted(&book, 350).usd, Some(12.));
     }
 
     #[test]

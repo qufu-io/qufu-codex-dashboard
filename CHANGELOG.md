@@ -2,6 +2,14 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.4
+
+- Fit model-specific weekly quota weights from all eligible history and project the current window's observed model mix.
+- Start eligible Standard GPT-6.3 Astra at about three times the included use of GPT-6.2 Astra. Learn departures from that ratio with new evidence.
+- Refresh pricing in the background and reprice saved responses when new tariffs become available.
+
+See [bilingual release notes](docs/CHANGES-1.2.4.md).
+
 ## 1.2.3 — 2026-12-31
 
 - Use per-response time, model evidence, context length and cache-write information for API-equivalent prices.

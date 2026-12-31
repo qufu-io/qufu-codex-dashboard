@@ -1,5 +1,13 @@
 # Measurements and history
 
+## Weekly model calibration since 1.2.4
+
+For each continuous, fully priced interval, the predictor sums per-model fixed-reference USD times learned percentage points per reference dollar. All eligible history in the verified account, plan and bucket contributes to a nonnegative regularized fit with robust residual weights. Sparse models use a pooled rate. Collinear designs retain priors. Historical validation trains on earlier reset cohorts only. The weekly card projects the accepted mix in the active reset window, using event prices for its API equivalent.
+
+For Plus, Pro and supported Business plans, the starting Standard GPT-6.3 Astra rate is one third of the Standard GPT-6.2 Astra rate. The coefficients can diverge as informative observations accumulate. Speed groups are separate. API prices and measured percentages receive no multiplier. [OpenAI included usage guidance](https://help.openai.com/en/articles/20001275-agentic-tools-in-chatgpt)
+
+The app checks the price catalog at startup and every six hours, retrying failed checks after 30 minutes. New model labels are retained with their usage. For models missing from the bundled reference, the first observed matching rate serves as an approximate historical and comparison price. Missing identities or incomplete prices still constrain coverage. Old chart data is retained separately from the new calculation.
+
 ## Response accounting since 1.2.3
 
 The local usage ledger keeps response identifiers, observed event times, thread and turn relationships, token categories, and the source of each model label. A response model reported by the server, a reroute, a sampling selection and a turn default carry different evidence. A missing served model stays unknown. Forks can contain copied messages. Session and portfolio totals use response identity and verified overlap before combining those records. Cached input is included in input, and reasoning is included in output. Context still uses the latest recorded occupancy and model window.

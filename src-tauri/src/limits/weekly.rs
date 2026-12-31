@@ -4,11 +4,13 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const METHOD: &str = "per-response-eligible-api-v2";
+mod regression;
+pub(super) const METHOD: &str = "per-model-fixed-usd-v3";
 const WEEK: i64 = 7 * 86400;
 
 #[derive(Default, Debug)]
 pub(super) struct Call {
+    pub model: String,
     pub at: i64,
     pub tokens: f64,
     pub event_usd: Option<f64>,
@@ -20,6 +22,8 @@ pub(super) struct Call {
 
 #[derive(Debug)]
 pub(super) struct Observation {
+    astra_prior: bool,
+    by_model: BTreeMap<String, f64>,
     start: i64,
     end: i64,
     reset: i64,
@@ -73,6 +77,8 @@ pub(super) fn observations(
         });
         if let (Some(p), Some(reason)) = (previous, invalid.or(crossing)) {
             result.push(Observation {
+                astra_prior: false,
+                by_model: BTreeMap::new(),
                 start: p.at,
                 end: point.at,
                 reset: point.reset,
@@ -105,6 +111,17 @@ pub(super) fn observations(
         let lo = calls.partition_point(|c| c.at <= start.at);
         let hi = calls.partition_point(|c| c.at <= point.at);
         let mut obs = Observation {
+            astra_prior: matches!(
+                plan,
+                "plus"
+                    | "pro"
+                    | "prolite"
+                    | "promax"
+                    | "business"
+                    | "business_standard"
+                    | "business_premium"
+            ),
+            by_model: BTreeMap::new(),
             start: start.at,
             end: point.at,
             reset: point.reset,
@@ -128,6 +145,7 @@ pub(super) fn observations(
             if let (Some(event), Some(fixed)) = (call.event_usd, call.fixed_usd) {
                 obs.event += event;
                 obs.fixed += fixed;
+                *obs.by_model.entry(call.model.clone()).or_default() += fixed;
                 obs.raw += call.tokens;
                 obs.proxy += usize::from(call.proxy);
             } else {
@@ -137,7 +155,7 @@ pub(super) fn observations(
         if delta > 15. || point.at - start.at < 30 {
             obs.rejected = Some("abrupt_percentage_change")
         }
-        if obs.event <= 0. && obs.rejected.is_none() {
+        if (obs.event <= 0. || obs.fixed <= 0.) && obs.rejected.is_none() {
             obs.rejected = Some("no_eligible_local_spend")
         }
         result.push(obs);
@@ -155,14 +173,7 @@ fn ratio(rows: &[&Observation], cost: impl Fn(&Observation) -> f64) -> f64 {
 
 pub(super) fn fit(history: &[Observation], at: i64, current_reset: i64, percent: f64) -> Value {
     let prior = &history[..history.partition_point(|r| r.end <= at)];
-    let first = prior
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, r)| r.delta > 0.)
-        .nth(239)
-        .map_or(0, |(i, _)| i);
-    let all = &prior[first..];
+    let all = prior;
     let accepted: Vec<_> = all.iter().filter(|r| r.rejected.is_none()).collect();
     let mut rejected = BTreeMap::new();
     for reason in all.iter().filter_map(|r| r.rejected) {
@@ -187,10 +198,10 @@ pub(super) fn fit(history: &[Observation], at: i64, current_reset: i64, percent:
         if train.len() < 3 {
             continue;
         }
-        let capacity = ratio(&train, |r| r.event);
+        let model = regression::Model::train(&train);
         tested_windows += 1;
         for r in test {
-            errors.push((100. * r.event / capacity - r.delta).abs() / r.delta * 100.);
+            errors.push((model.predict(r) - r.delta).abs() / r.delta * 100.);
         }
     }
     let high_error = if errors.len() >= 4 {
@@ -226,9 +237,23 @@ pub(super) fn fit(history: &[Observation], at: i64, current_reset: i64, percent:
     {
         return result;
     }
-    let capacity = ratio(&accepted, |r| r.event);
-    let fixed = ratio(&accepted, |r| r.fixed);
-    let raw = ratio(&accepted, |r| r.raw);
+    let model = regression::Model::train(&accepted);
+    let mix: Vec<_> = accepted
+        .iter()
+        .copied()
+        .filter(|r| r.reset == current_reset)
+        .collect();
+    let predicted: f64 = mix.iter().map(|row| model.predict(row)).sum();
+    if predicted <= 0. || !predicted.is_finite() {
+        return result;
+    }
+    let capacity = 100. * mix.iter().map(|row| row.event).sum::<f64>() / predicted;
+    let fixed = 100. * mix.iter().map(|row| row.fixed).sum::<f64>() / predicted;
+    let raw = 100. * mix.iter().map(|row| row.raw).sum::<f64>() / predicted;
+    result["modelFit"] = model.diagnostics(&mix);
+    result["currentMixIntervals"] = json!(mix.len());
+    result["previousMedianUsd"] = json!(ratio(&accepted, |row| row.event));
+    let unstable = unstable || model.has_unvalidated_component(&mix);
     result["apiUsdCapacity"] = json!(capacity);
     result["apiUsdUsed"] = json!(capacity * percent / 100.);
     result["fixedApiUsdCapacity"] = json!(fixed);
@@ -398,7 +423,7 @@ pub(super) fn record_call(
 
 pub(super) fn refresh_prices(db: &Connection) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
-    let generation = pricing::tariff_generation();
+    let generation = format!("{METHOD}:{}", pricing::tariff_generation());
     let previous: Option<String> = db
         .query_row(
             "SELECT generation FROM response_quote_generation_v2 WHERE key=1",
@@ -412,7 +437,9 @@ pub(super) fn refresh_prices(db: &Connection) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
     let mut q=tx.prepare("SELECT e.id,p.price_model,e.tier,e.usage_json,e.at,e.eligible,e.model_source,e.tier_source,event_usd,fixed_usd,complete,event_tariff,fixed_tariff FROM response_evidence_v2 e JOIN response_quote_inputs_v2 p USING(id) WHERE e.model_source!='conflict'")?;
     let mut rows = q.query([])?;
-    let mut changed = false;
+    let mut changed = previous
+        .as_ref()
+        .is_some_and(|old| !old.starts_with(METHOD));
     while let Some(r) = rows.next()? {
         let (id, model, tier, at, eligible, source, tier_source): (
             String,
@@ -477,7 +504,7 @@ pub(super) fn refresh_prices(db: &Connection) -> rusqlite::Result<()> {
     drop(rows);
     drop(q);
     if changed {
-        tx.execute("DELETE FROM chart_accounts_v2", [])?;
+        tx.execute("DELETE FROM chart_accounts_v3", [])?;
     }
     tx.execute(
         "INSERT OR REPLACE INTO response_quote_generation_v2 VALUES(1,?1)",
@@ -504,17 +531,23 @@ fn qualifies(
         && matches!(source, "response" | "record" | "reroute")
         && !event.partial
         && !fixed.partial
-        && !event.approximate
-        && !fixed.approximate
         && event.usd.is_some()
         && fixed.usd.is_some()
 }
 
 pub(super) fn load_calls(db: &Connection) -> rusqlite::Result<Vec<Call>> {
-    let mut q=db.prepare("SELECT at,raw,event_usd,fixed_usd,eligible=0,complete,model_source!='response' FROM response_evidence_v2 e WHERE NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=e.id)
-        UNION ALL SELECT at,noncached+cached+output,NULL,NULL,0,0,1 FROM usage u WHERE NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) ORDER BY at")?;
+    let mut q=db.prepare("SELECT e.at,e.raw,e.event_usd,e.fixed_usd,e.eligible=0,e.complete,e.model_source!='response',p.price_model,e.tier FROM response_evidence_v2 e LEFT JOIN response_quote_inputs_v2 p USING(id) WHERE NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=e.id)
+        UNION ALL SELECT at,noncached+cached+output,NULL,NULL,0,0,1,NULL,NULL FROM usage u WHERE NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) ORDER BY at")?;
     let rows = q.query_map([], |r| {
         Ok(Call {
+            model: regression::group(
+                r.get::<_, Option<String>>(7)?
+                    .as_deref()
+                    .unwrap_or_default(),
+                r.get::<_, Option<String>>(8)?
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
             at: r.get(0)?,
             tokens: r.get(1)?,
             event_usd: r.get(2)?,
@@ -745,7 +778,7 @@ pub(super) fn summarize_period(
             .add(raw, eligible, complete, event, fixed, r.get(8)?);
         *roles.entry(r.get(6)?).or_default() += 1;
     }
-    let snapshot=db.query_row("SELECT sol FROM chart_daily_v2 WHERE minutes=10080 AND scope=?1 AND at>=?2 AND at<?3 AND sol IS NOT NULL ORDER BY at DESC LIMIT 1",params![scope,from,until],|r|r.get::<_,String>(0)).optional()?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+    let snapshot=db.query_row("SELECT sol FROM chart_daily_v3 WHERE minutes=10080 AND scope=?1 AND at>=?2 AND at<?3 AND sol IS NOT NULL ORDER BY at DESC LIMIT 1",params![scope,from,until],|r|r.get::<_,String>(0)).optional()?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
     let cap = snapshot
         .as_ref()
         .filter(|v| v["at"].as_i64().is_some_and(|at| until - at <= WEEK))
@@ -900,6 +933,7 @@ mod tests {
     }
     fn call(at: i64, usd: f64) -> Call {
         Call {
+            model: "synthetic".into(),
             at,
             tokens: 10000.,
             event_usd: Some(usd),
@@ -916,6 +950,94 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn standard_astra_starts_at_three_and_learns_a_different_ratio() {
+        let (mut points, mut calls) = (Vec::new(), Vec::new());
+        for i in 1..=20 {
+            let is_old = i % 2 == 1;
+            let first = calls.len();
+            cohort(
+                &mut points,
+                &mut calls,
+                i * 1000,
+                if is_old { 25. } else { 50. },
+            );
+            for call in &mut calls[first..] {
+                call.model = if is_old {
+                    "gpt-6.2-astra"
+                } else {
+                    "gpt-6.3-astra"
+                }
+                .into();
+            }
+        }
+        let rows = observations(&calls, &points, "a", "pro", "codex");
+        let old = &rows[0];
+        let new = rows
+            .iter()
+            .find(|r| r.delta > 0. && r.reset == 2400)
+            .unwrap();
+        let initial = regression::Model::train(&[old]);
+        assert!((initial.predict(old) / initial.predict(new) * 2. - 3.).abs() < 1e-8);
+        let accepted = rows
+            .iter()
+            .filter(|r| r.rejected.is_none())
+            .collect::<Vec<_>>();
+        let trained = regression::Model::train(&accepted);
+        assert!((trained.predict(old) / trained.predict(new) * 2. - 2.).abs() < 0.1);
+        assert_ne!(regression::group("gpt-6.3-astra", "fast"), "gpt-6.3-astra");
+        assert_eq!(
+            regression::group("gpt-6.3-astra", "default"),
+            "gpt-6.3-astra"
+        );
+        for point in &mut points {
+            point.plan = Some("enterprise".into());
+        }
+        let other = observations(&calls, &points, "a", "enterprise", "codex");
+        let no_prior = regression::Model::train(&[&other[0]]);
+        assert!((no_prior.predict(old) / no_prior.predict(new) * 2. - 1.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn model_regression_uses_early_evidence_and_projects_current_window_mix() {
+        let (mut points, mut calls) = (Vec::new(), Vec::new());
+        for i in 1..=52 {
+            let base = i * 1000;
+            let first = calls.len();
+            let is_b = i <= 2 || i == 52;
+            cohort(&mut points, &mut calls, base, if is_b { 25. } else { 100. });
+            for c in &mut calls[first..] {
+                c.model = if is_b { "b" } else { "a" }.into();
+            }
+        }
+        let rows = observations(&calls, &points, "a", "pro", "codex");
+        let v = fit(&rows, 52300, 52400, 25.);
+        assert_eq!(v["intervals"], 260);
+        assert_eq!(v["modelFit"]["resetCohorts"]["b"], 3);
+        assert!((v["apiUsdCapacity"].as_f64().unwrap() - 500.).abs() < 15.);
+        assert_eq!(v["previousMedianUsd"], 2000.);
+    }
+
+    #[test]
+    fn collinear_model_costs_remain_pooled() {
+        let (mut points, mut calls) = (Vec::new(), Vec::new());
+        cohort(&mut points, &mut calls, 1000, 10.);
+        let mut copies: Vec<_> = calls.iter().map(|c| call(c.at, 10.)).collect();
+        for c in &mut copies {
+            c.model = "second".into();
+        }
+        calls.extend(copies);
+        calls.sort_by_key(|c| c.at);
+        let v = fit(
+            &observations(&calls, &points, "a", "pro", "codex"),
+            1300,
+            1400,
+            25.,
+        );
+        assert_eq!(v["modelFit"]["percentagePointsPerFixedUsd"], json!({}));
+        assert_eq!(v["reliability"], "unstable");
+    }
+
     #[test]
     fn five_point_observations_hold_out_entire_past_reset_windows_and_ignore_future_data() {
         let (mut points, mut calls) = (Vec::new(), Vec::new());
@@ -980,6 +1102,69 @@ mod tests {
             Some("account_or_observation_gap")
         );
     }
+    #[test]
+    fn future_tariff_reprices_saved_usage_without_reopening_rollouts() {
+        // Keep the process-wide test catalog isolated from tests running in parallel.
+        if std::env::var_os("QUFU_TEST_FUTURE_RATE").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("QUFU_TEST_FUTURE_RATE", "1")
+                .args(["--exact", "limits::weekly::tests::future_tariff_reprices_saved_usage_without_reopening_rollouts"])
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE chart_accounts_v3(scope TEXT PRIMARY KEY);
+            INSERT INTO chart_accounts_v3 VALUES('a');
+            INSERT INTO response_quote_inputs_v2 VALUES('response:new','gpt-6.4-astra',NULL);",
+        )
+        .unwrap();
+        let usage = data::Usage {
+            input: 1000,
+            cache: 500,
+            output: 40,
+            total: 1040,
+            ..Default::default()
+        };
+        db.execute("INSERT INTO response_evidence_v2(id,thread,at,model_source,role,tier,tier_source,usage_json,eligible,complete,event_tariff,fixed_tariff,raw,method)
+            VALUES('response:new','test',1799000000,'record','main','standard','record',?1,1,0,0,'test',1040,'test')",[json!(usage).to_string()]).unwrap();
+        refresh_prices(&db).unwrap();
+        let read = || {
+            db.query_row(
+                "SELECT event_usd,fixed_usd,complete,raw FROM response_evidence_v2",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<f64>>(0)?,
+                        r.get::<_, Option<f64>>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(read(), (None, None, false, 1040));
+        let mut catalog: Value = serde_json::from_str(include_str!("../../prices.json")).unwrap();
+        catalog["updated_at"] = json!(1800000000);
+        catalog["rates"]["gpt-6.4-astra|standard|short"] =
+            json!({"input":8.,"cache":0.4,"output":40.});
+        let path = std::env::temp_dir().join(format!("qufu-rate-{}.json", std::process::id()));
+        std::fs::write(&path, catalog.to_string()).unwrap();
+        assert!(pricing::load_cached_tariff(&path));
+        std::fs::remove_file(path).unwrap();
+        refresh_prices(&db).unwrap();
+        assert_eq!(read(), (Some(0.0058), Some(0.0058), true, 1040));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM chart_accounts_v3", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn billing_period_uses_only_bracketed_unique_calls_and_keeps_unknown_separate() {
         let p = std::env::temp_dir().join(format!(
