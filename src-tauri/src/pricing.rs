@@ -12,7 +12,7 @@ use std::{
 
 const URL: &str = "https://developers.openai.com/api/docs/pricing.md";
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rate {
     input: f64,
     cache: Option<f64>,
@@ -30,10 +30,13 @@ pub struct Catalog {
     pub rates: BTreeMap<String, Rate>,
     #[serde(default)]
     retained: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revisions: BTreeMap<i64, BTreeMap<String, Option<Rate>>>,
 }
 #[derive(Clone)]
 struct State {
     catalog: Catalog,
+    generation: String,
     origin: String,
     checking: bool,
     coverage: BTreeMap<String, bool>,
@@ -41,13 +44,29 @@ struct State {
 static STATE: OnceLock<RwLock<State>> = OnceLock::new();
 fn state() -> &'static RwLock<State> {
     STATE.get_or_init(|| {
+        let catalog = serde_json::from_str(include_str!("../prices.json")).unwrap_or_default();
         RwLock::new(State {
-            catalog: serde_json::from_str(include_str!("../prices.json")).unwrap_or_default(),
+            generation: catalog_generation(&catalog),
+            catalog,
             origin: "bundled".into(),
             checking: false,
             coverage: BTreeMap::new(),
         })
     })
+}
+fn catalog_generation(catalog: &Catalog) -> String {
+    use sha2::{Digest, Sha256};
+    let evidence = serde_json::to_vec(&(
+        FIXED_TARIFF_VERSION,
+        &catalog.rates,
+        &catalog.revisions,
+        &catalog.retained,
+    ))
+    .expect("serializable tariff table");
+    format!("{FIXED_TARIFF_VERSION}:{:x}", Sha256::digest(evidence))
+}
+pub fn tariff_generation() -> String {
+    state().read().unwrap().generation.clone()
 }
 fn money(s: &str) -> Option<f64> {
     s.trim()
@@ -114,6 +133,32 @@ pub fn normalize_tier(tier: &str) -> String {
 }
 
 const ULTRAFAST_62_LIST_START: i64 = 1_803_888_000; // 2027-03-01 00:00 PST
+const ASTRA_63_LAUNCH_DAY: i64 = 1_796_947_200;
+const FIXED_TARIFF_AT: i64 = 1_798_675_200;
+pub const FIXED_TARIFF_VERSION: &str = "openai-list-2026-12-31-v1";
+
+#[derive(Clone, Copy)]
+pub enum TariffBasis {
+    AtEvent,
+    Fixed,
+}
+
+pub fn event_tariff_version(at: i64) -> i64 {
+    if at <= 0 {
+        return 0;
+    }
+    let state = state().read().unwrap();
+    let observed = state
+        .catalog
+        .revisions
+        .range(..=at)
+        .next_back()
+        .map_or(1, |(&date, _)| date);
+    [ASTRA_63_LAUNCH_DAY, ULTRAFAST_62_LIST_START]
+        .into_iter()
+        .filter(|&date| date <= at)
+        .fold(observed, i64::max)
+}
 
 pub(crate) fn pricing_tier_at(model: &str, tier: &str, at: i64) -> String {
     let tier = normalize_tier(tier);
@@ -133,19 +178,20 @@ pub(crate) fn pricing_tier_at(model: &str, tier: &str, at: i64) -> String {
     .into()
 }
 
-/// Fixed bundled API short-context ratios for the derived quota projection.
-/// Context length and cache-write detail aren't available in quota samples.
-/// The billed API pricing engine remains independent of this approximation.
 fn quota_catalog() -> &'static Catalog {
     static BASIS_CATALOG: OnceLock<Catalog> = OnceLock::new();
     BASIS_CATALOG
         .get_or_init(|| serde_json::from_str(include_str!("../prices.json")).unwrap_or_default())
 }
 pub fn quota_short_usd(model: &str, tier: &str, raw: [f64; 3]) -> Option<f64> {
-    let rate =
-        quota_catalog()
-            .rates
-            .get(&key(&normalize_model(model), &normalize_tier(tier), false))?;
+    let (rate, _) = tariff_at(
+        quota_catalog(),
+        model,
+        &normalize_tier(tier),
+        false,
+        FIXED_TARIFF_AT,
+        false,
+    )?;
     let mut usd = 0.;
     for (tokens, price) in raw
         .into_iter()
@@ -163,40 +209,6 @@ pub fn quota_short_usd(model: &str, tier: &str, raw: [f64; 3]) -> Option<f64> {
 }
 pub(crate) const QUOTA_REFERENCE_MODEL: &str = "gpt-6.2-sol";
 
-pub fn sol_short_equivalent(model: &str, tier: &str, raw: [f64; 3]) -> Option<[f64; 3]> {
-    let book = quota_catalog();
-    let sol = book
-        .rates
-        .get(&key(QUOTA_REFERENCE_MODEL, "standard", false))?;
-    let ratio = book
-        .rates
-        .get(&key(&normalize_model(model), &normalize_tier(tier), false))?;
-    let prices = [Some(ratio.input), ratio.cache, Some(ratio.output)];
-    let basis = [Some(sol.input), sol.cache, Some(sol.output)];
-    let mut normalized = [0.; 3];
-    for j in 0..3 {
-        if !raw[j].is_finite() || raw[j] < 0. {
-            return None;
-        }
-        if raw[j] != 0. {
-            let numerator = prices[j]?;
-            let denominator = basis[j]?;
-            if !numerator.is_finite()
-                || !denominator.is_finite()
-                || numerator <= 0.
-                || denominator <= 0.
-            {
-                return None;
-            }
-            normalized[j] = raw[j] * numerator / denominator;
-            if !normalized[j].is_finite() {
-                return None;
-            }
-        }
-    }
-    Some(normalized)
-}
-
 fn cells(line: &str) -> Vec<String> {
     line.trim_matches('|')
         .split('|')
@@ -210,6 +222,7 @@ pub fn parse(markdown: &str) -> Result<Catalog, String> {
         source: URL.into(),
         rates: BTreeMap::new(),
         retained: BTreeSet::new(),
+        revisions: BTreeMap::new(),
     };
     let mut tier = String::new();
     let mut headers = Vec::<String>::new();
@@ -243,7 +256,15 @@ pub fn parse(markdown: &str) -> Result<Catalog, String> {
         let Some(model_index) = headers.iter().position(|v| v == "model") else {
             continue;
         };
-        if tier.is_empty() || raw.len() != headers.len() {
+        if tier.is_empty()
+            || raw.len() != headers.len()
+            || headers.iter().any(|h| {
+                matches!(
+                    h.as_str(),
+                    "training" | "modality" | "use case" | "estimated cost"
+                )
+            })
+        {
             continue;
         }
         let model = raw[model_index]
@@ -310,7 +331,10 @@ pub fn parse(markdown: &str) -> Result<Catalog, String> {
                 }
             }
             if has_input && has_output {
-                book.rates.insert(key(model, &tier, long), r);
+                let explicit_long = raw[model_index].contains("(long context)");
+                let effective_tier = pricing_tier_at(model, &tier, book.updated_at);
+                book.rates
+                    .insert(key(model, &effective_tier, long || explicit_long), r);
             }
         }
     }
@@ -344,7 +368,10 @@ impl Quote {
                 out.partial = true;
             }
         }
-        if !found && out.total_tokens == 0 {
+        if out.priced_tokens == 0 && out.total_tokens > 0 {
+            out.usd = None;
+            out.partial = true;
+        } else if !found && out.total_tokens == 0 {
             out.usd = Some(0.);
         }
         out
@@ -394,7 +421,8 @@ fn resolve<'a>(book: &'a Catalog, model: &str, tier: &str, long: bool) -> Option
     if matches!(
         tier,
         "ultrafast-promotion" | "ultrafast-list" | "ultrafast-undated"
-    ) {
+    ) || book.rates.contains_key(&key(&base, "standard", false))
+    {
         return None;
     }
     let (group, minor) = family(&base)?;
@@ -430,19 +458,86 @@ fn resolve<'a>(book: &'a Catalog, model: &str, tier: &str, long: bool) -> Option
         .map(|(_, r)| (r, true))
 }
 pub fn quote_in(book: &Catalog, model: &str, tier: &str, usage: &Usage, long: bool) -> Quote {
+    quote_in_at(book, model, tier, usage, long, i64::MAX, true)
+}
+
+fn tariff_at<'a>(
+    book: &'a Catalog,
+    model: &str,
+    tier: &str,
+    long: bool,
+    at: i64,
+    family_proxy: bool,
+) -> Option<(&'a Rate, bool)> {
+    let normalized = normalize_model(model);
+    let base = model_base(&normalized);
+    if (base == "gpt-6.3-astra" && (at < ASTRA_63_LAUNCH_DAY || tier.starts_with("ultrafast")))
+        || (matches!(
+            base.as_str(),
+            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol"
+        ) && tier == "flex")
+    {
+        return None;
+    }
+    let flat = long
+        && (book.rates.contains_key(&key(&normalized, tier, false))
+            || book.rates.contains_key(&key(&base, tier, false)))
+        && !book.rates.contains_key(&key(&normalized, tier, true))
+        && !book.rates.contains_key(&key(&base, "standard", true))
+        && !book.rates.contains_key(&key(&base, tier, true));
+    let long = long && !flat;
+    for candidate in [&normalized, &base] {
+        let k = key(candidate, tier, long);
+        if let Some(current) = book.rates.get(&k) {
+            let prior = book
+                .revisions
+                .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+                .find_map(|(_, changes)| changes.get(&k));
+            let rate = match prior {
+                Some(before) => before.as_ref()?,
+                None => current,
+            };
+            return Some((
+                rate,
+                candidate != &normalized || prior.is_some() || book.retained.contains(&k),
+            ));
+        }
+    }
+    if family_proxy {
+        resolve(book, model, tier, long)
+    } else {
+        None
+    }
+}
+
+fn quote_in_at(
+    book: &Catalog,
+    model: &str,
+    tier: &str,
+    usage: &Usage,
+    long: bool,
+    at: i64,
+    family_proxy: bool,
+) -> Quote {
     let mut q = Quote {
         total_tokens: usage.total,
+        partial: usage.total > 0,
         ..Default::default()
     };
     if usage
         .cache
         .checked_add(usage.write)
         .is_none_or(|v| v > usage.input)
-        || usage.write_long > usage.write
+        || usage
+            .write_long
+            .checked_add(usage.write_unknown)
+            .is_none_or(|known| known > usage.write)
     {
         return q;
     }
-    let Some((r, approximate)) = resolve(book, model, &normalize_tier(tier), long) else {
+    let Some((r, approximate)) =
+        tariff_at(book, model, &normalize_tier(tier), long, at, family_proxy)
+    else {
         return q;
     };
     let input = if usage.cache_missing {
@@ -450,12 +545,15 @@ pub fn quote_in(book: &Catalog, model: &str, tier: &str, usage: &Usage, long: bo
     } else {
         usage.input - usage.cache - usage.write
     };
-    q.partial = usage.cache_missing;
+    q.partial = usage.cache_missing || usage.write_unknown > 0;
     let mut total = input as f64 * r.input + usage.output as f64 * r.output;
     let mut priced = input + usage.output;
     for (count, rate) in [
         (usage.cache, r.cache),
-        (usage.write - usage.write_long, r.write),
+        (
+            usage.write - usage.write_long - usage.write_unknown,
+            r.write,
+        ),
         (usage.write_long, r.write_long),
     ] {
         if count > 0 {
@@ -480,8 +578,20 @@ pub fn quote(model: &str, tier: &str, usage: &Usage, long: bool) -> Quote {
     quote_at(model, tier, usage, long, chrono::Utc::now().timestamp())
 }
 pub fn quote_at(model: &str, tier: &str, usage: &Usage, long: bool, at: i64) -> Quote {
+    response_bucket_quote(model, tier, usage, long, at)
+}
+
+pub fn response_bucket_quote(model: &str, tier: &str, usage: &Usage, long: bool, at: i64) -> Quote {
     let tier = pricing_tier_at(model, tier, at);
-    let q = quote_in(&state().read().unwrap().catalog, model, &tier, usage, long);
+    let q = quote_in_at(
+        &state().read().unwrap().catalog,
+        model,
+        &tier,
+        usage,
+        long,
+        at,
+        false,
+    );
     if usage.total > 0 {
         state().write().unwrap().coverage.insert(
             key(&normalize_model(model), &tier, long),
@@ -494,7 +604,70 @@ pub fn quote_at(model: &str, tier: &str, usage: &Usage, long: bool, at: i64) -> 
 pub fn cost(model: &str, tier: &str, usage: &Usage, long: bool) -> Option<f64> {
     quote(model, tier, usage, long).usd
 }
+pub fn long_context(_model: &str, _tier: &str, total_input: u64) -> bool {
+    total_input > 272_000
+}
+
+pub fn response_quote(
+    model: &str,
+    tier: &str,
+    usage: &Usage,
+    at: i64,
+    basis: TariffBasis,
+) -> Quote {
+    let long = long_context(model, tier, usage.input);
+    match basis {
+        TariffBasis::AtEvent => {
+            let tier = pricing_tier_at(model, tier, at);
+            quote_in_at(
+                &state().read().unwrap().catalog,
+                model,
+                &tier,
+                usage,
+                long,
+                at,
+                false,
+            )
+        }
+        TariffBasis::Fixed => {
+            let tier = pricing_tier_at(model, tier, FIXED_TARIFF_AT);
+            quote_in_at(
+                quota_catalog(),
+                model,
+                &tier,
+                usage,
+                long,
+                FIXED_TARIFF_AT,
+                false,
+            )
+        }
+    }
+}
+
 pub fn merge(mut previous: Catalog, incoming: Catalog) -> Catalog {
+    for (k, next) in &incoming.rates {
+        let before = previous.rates.get(k);
+        // An older local cache may predate a tariff whose release is documented in the bundle.
+        if before.is_none() && quota_catalog().rates.get(k) == Some(next) {
+            continue;
+        }
+        let has_recorded_change = incoming
+            .revisions
+            .iter()
+            .any(|(at, changes)| *at > previous.updated_at && changes.contains_key(k));
+        if before != Some(next) && incoming.updated_at > previous.updated_at && !has_recorded_change
+        {
+            previous
+                .revisions
+                .entry(incoming.updated_at)
+                .or_default()
+                .entry(k.clone())
+                .or_insert_with(|| before.cloned());
+        }
+    }
+    for (at, changes) in incoming.revisions {
+        previous.revisions.entry(at).or_default().extend(changes);
+    }
     previous.retained = previous
         .rates
         .keys()
@@ -524,15 +697,22 @@ pub fn info() -> Value {
 }
 fn valid(c: &Catalog) -> bool {
     c.rates.len() >= 3
-        && c.rates.values().all(|r| {
-            r.input.is_finite()
-                && r.input >= 0.
-                && r.output.is_finite()
-                && r.output >= 0.
-                && r.cache.is_none_or(|v| v.is_finite() && v >= 0.)
-                && r.write.is_none_or(|v| v.is_finite() && v >= 0.)
-                && r.write_long.is_none_or(|v| v.is_finite() && v >= 0.)
-        })
+        && c.rates
+            .values()
+            .chain(
+                c.revisions
+                    .values()
+                    .flat_map(|changes| changes.values().flatten()),
+            )
+            .all(|r| {
+                r.input.is_finite()
+                    && r.input >= 0.
+                    && r.output.is_finite()
+                    && r.output >= 0.
+                    && r.cache.is_none_or(|v| v.is_finite() && v >= 0.)
+                    && r.write.is_none_or(|v| v.is_finite() && v >= 0.)
+                    && r.write_long.is_none_or(|v| v.is_finite() && v >= 0.)
+            })
 }
 pub fn refresh(directory: &Path) -> Result<(), String> {
     let client = reqwest::blocking::Client::builder()
@@ -564,20 +744,27 @@ pub fn refresh(directory: &Path) -> Result<(), String> {
     std::fs::write(&temp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(temp, directory.join("prices.json")).map_err(|e| e.to_string())?;
     let mut s = state().write().unwrap();
+    s.generation = catalog_generation(&book);
     s.catalog = book;
     s.origin = "live".into();
     Ok(())
 }
-pub fn start(directory: std::path::PathBuf) {
-    if let Some(book) = std::fs::read(directory.join("prices.json"))
+pub fn load_cached_tariff(path: &std::path::Path) -> bool {
+    if let Some(book) = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<Catalog>(&b).ok())
         .filter(|book| book.schema_version == 2 && valid(book))
     {
         let mut s = state().write().unwrap();
         s.catalog = cached_catalog(s.catalog.clone(), book);
+        s.generation = catalog_generation(&s.catalog);
         s.origin = "cache".into();
+        return true;
     }
+    false
+}
+pub fn start(directory: std::path::PathBuf) {
+    load_cached_tariff(&directory.join("prices.json"));
     state().write().unwrap().checking = true;
     std::thread::spawn(move || {
         let _ = refresh(&directory);
@@ -598,13 +785,11 @@ mod tests {
             (current.input, current.cache, current.output)
         );
         let raw = [100., 200., 300.];
+        let sol = quota_short_usd("gpt-6.2-sol", "standard", raw).unwrap();
+        assert_eq!(quota_short_usd("gpt-6.1-sol", "standard", raw), Some(sol));
         assert_eq!(
-            sol_short_equivalent("gpt-6.2-sol", "standard", raw),
-            Some(raw)
-        );
-        assert_eq!(
-            sol_short_equivalent("gpt-6.2-astra", "standard", raw),
-            Some([400., 800., 1200.])
+            quota_short_usd("gpt-6.2-astra", "standard", raw),
+            Some(4. * sol)
         );
     }
 
@@ -659,6 +844,219 @@ mod tests {
         assert!(valid(
             &serde_json::from_str::<Catalog>(include_str!("../prices.json")).unwrap()
         ));
+    }
+
+    #[test]
+    fn astra_63_prices_each_response_at_its_total_input_threshold() {
+        let usage = Usage {
+            input: 272_000,
+            cache: 270_000,
+            write: 1_000,
+            write_long: 400,
+            output: 500,
+            reasoning: 123,
+            total: 272_500,
+            ..Default::default()
+        };
+        let mut longer = usage.clone();
+        longer.input += 1;
+        longer.total += 1;
+        for basis in [TariffBasis::AtEvent, TariffBasis::Fixed] {
+            for (tier, scale) in [("standard", 1.), ("priority", 2.), ("batch", 0.5)] {
+                for (u, usd) in [(&usage, 0.150000), (&longer, 0.290016)] {
+                    let q = response_quote("gpt-6.3-astra-ultra", tier, u, FIXED_TARIFF_AT, basis);
+                    assert!(!q.partial && !q.approximate);
+                    assert_eq!(q.priced_tokens, u.total);
+                    assert!((q.usd.unwrap() - usd * scale).abs() < 1e-12);
+                }
+            }
+            for tier in ["ultrafast", "flex", "unrecognized"] {
+                assert!(
+                    response_quote("gpt-6.3-astra", tier, &usage, FIXED_TARIFF_AT, basis)
+                        .usd
+                        .is_none()
+                );
+            }
+        }
+        assert!(response_quote(
+            "gpt-6.3-astra",
+            "fast",
+            &usage,
+            ASTRA_63_LAUNCH_DAY - 1,
+            TariffBasis::AtEvent
+        )
+        .usd
+        .is_none());
+    }
+
+    #[test]
+    fn unknown_write_duration_preserves_only_the_identifiable_components() {
+        let u = Usage {
+            input: 100,
+            cache: 40,
+            write: 20,
+            write_long: 5,
+            write_unknown: 10,
+            output: 20,
+            total: 120,
+            ..Default::default()
+        };
+        let q = response_quote(
+            "gpt-6.3-astra",
+            "standard",
+            &u,
+            FIXED_TARIFF_AT,
+            TariffBasis::Fixed,
+        );
+        assert!(q.partial);
+        assert_eq!(q.priced_tokens, 110);
+        assert!(
+            (q.usd.unwrap() - (40. * 8. + 40. * 0.4 + 5. * 10. + 5. * 20. + 20. * 40.) / 1e6).abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn observed_price_changes_survive_refresh_and_restart_without_repricing_earlier_usage() {
+        let book = |at, input| {
+            let mut book = Catalog {
+                schema_version: 2,
+                updated_at: at,
+                ..Default::default()
+            };
+            book.rates.insert(
+                key("gpt-test", "standard", false),
+                Rate {
+                    input,
+                    ..Default::default()
+                },
+            );
+            book
+        };
+        let v1 = book(100, 2.);
+        let v2 = merge(v1.clone(), book(200, 3.));
+        let v3 = merge(v2, book(300, 8.));
+        let cache = merge(v3, book(350, 8.));
+        assert_eq!(
+            catalog_generation(&cache),
+            catalog_generation(&merge(cache.clone(), book(370, 8.)))
+        );
+        assert_ne!(
+            catalog_generation(&cache),
+            catalog_generation(&merge(cache.clone(), book(370, 9.)))
+        );
+        let restarted = merge(
+            v1,
+            serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap(),
+        );
+        for (t, p) in [
+            (150, 2.),
+            (200, 3.),
+            (299, 3.),
+            (300, 8.),
+            (349, 8.),
+            (350, 8.),
+        ] {
+            assert_eq!(
+                tariff_at(&restarted, "gpt-test", "standard", false, t, false)
+                    .unwrap()
+                    .0
+                    .input,
+                p
+            );
+        }
+    }
+
+    #[test]
+    fn current_comparison_rates_and_a_preexisting_cache_keep_distinct_eras() {
+        let bundled = quota_catalog().clone();
+        let u = Usage {
+            input: 100_000,
+            total: 100_000,
+            ..Default::default()
+        };
+        let current = response_quote(
+            "gpt-5.6-sol",
+            "standard",
+            &u,
+            FIXED_TARIFF_AT - 1,
+            TariffBasis::Fixed,
+        );
+        let previous = response_quote(
+            "gpt-5.6-sol",
+            "standard",
+            &u,
+            FIXED_TARIFF_AT - 1,
+            TariffBasis::AtEvent,
+        );
+        assert_eq!(current.usd, Some(0.5));
+        assert_eq!(previous.usd, Some(0.4));
+        assert!(previous.approximate);
+        let older_cache = Catalog {
+            updated_at: ASTRA_63_LAUNCH_DAY - 1,
+            schema_version: 2,
+            ..Default::default()
+        };
+        let merged = merge(older_cache, bundled);
+        let q = quote_in_at(
+            &merged,
+            "gpt-6.3-astra",
+            "standard",
+            &u,
+            false,
+            ASTRA_63_LAUNCH_DAY,
+            false,
+        );
+        assert_eq!(q.usd, Some(0.8));
+    }
+
+    #[test]
+    fn empty_band_does_not_turn_a_missing_price_into_zero_dollars() {
+        let zero =
+            response_bucket_quote("gpt-5.4", "fast", &Usage::default(), false, FIXED_TARIFF_AT);
+        let usage = Usage {
+            input: 275_000,
+            total: 275_000,
+            ..Default::default()
+        };
+        let unpriced = response_bucket_quote("gpt-5.4", "fast", &usage, true, FIXED_TARIFF_AT);
+        assert_eq!(zero.usd, Some(0.));
+        assert_eq!(unpriced.usd, None);
+        let combined = Quote::combine([zero, unpriced]);
+        assert_eq!(combined.usd, None);
+        assert!(combined.partial);
+    }
+
+    #[test]
+    fn session_and_turn_cost_match_the_individual_calls_across_tariff_and_input_bands() {
+        let mut r = crate::data::Rollout::default();
+        let date1 = "2026-12-30T23:59:59Z";
+        let date2 = "2026-12-31T00:00:01Z";
+        let mut expected = 0.;
+        let mut total_input = 0u64;
+        let mut total_cache = 0u64;
+        let mut total_output = 0u64;
+        for (index, (model, date, input, cache, output, cost)) in [
+            ("gpt-5.6-sol", date1, 100000, 0, 1000, 0.42),
+            ("gpt-5.6-sol", date2, 100000, 0, 1000, 0.53),
+            ("gpt-6.3-astra", date2, 272000, 270000, 1000, 0.164),
+            ("gpt-6.3-astra", date2, 272001, 270000, 1000, 0.308016),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            expected += cost;
+            total_input += input;
+            total_cache += cache;
+            total_output += output;
+            let totals = json!({"input_tokens":total_input,"cached_input_tokens":total_cache,"output_tokens":total_output});
+            let call = json!({"type":"token_usage_record","timestamp":date,"payload":{"response_id":format!("r{index}"),"thread_id":"fixture","turn_id":"task","model":"selected-model","response":{"model":model,"service_tier":"standard"},"usage":{"input_tokens":input,"cached_input_tokens":cache,"output_tokens":output},"thread_token_usage":totals,"turn_token_usage":totals}});
+            r.ingest(call, "fixture");
+        }
+        for quote in [r.cost_quote(), r.turns.latest().unwrap().quote()] {
+            assert!((quote.usd.unwrap() - expected).abs() < 1e-10);
+            assert_eq!(quote.priced_tokens, total_input + total_output);
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 pub mod data;
 pub mod limits;
+pub mod native_usage;
 pub mod pricing;
 pub mod quota;
 mod reset_alert;
@@ -371,10 +372,14 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             pricing::start(config_dir.clone());
             let mut reset_alert = reset_alert::ResetAlert::default();
+            let evidence_db = app.path().app_data_dir()?.join("quota-learning.sqlite3");
             app.state::<quota::Feed>()
                 .start_with(move |reading, reset_credits| {
                     if reset_alert.observe(reading, reset_credits) {
                         reset_alert::play(&config_dir);
+                    }
+                    if reset_alert.flush_evidence(&evidence_db).is_err() {
+                        eprintln!("Quota reset evidence write deferred");
                     }
                 });
             let handle = app.handle().clone();

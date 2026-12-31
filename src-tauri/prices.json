@@ -1,7 +1,49 @@
 {
-  "updated_at": 1792994464,
+  "updated_at": 1798675200,
   "source": "https://developers.openai.com/api/docs/pricing.md",
   "rates": {
+    "gpt-6.3-astra|standard|short": {
+      "input": 8,
+      "cache": 0.4,
+      "write": 10,
+      "write_long": 20,
+      "output": 40
+    },
+    "gpt-6.3-astra|standard|long": {
+      "input": 16,
+      "cache": 0.8,
+      "write": 20,
+      "write_long": 40,
+      "output": 60
+    },
+    "gpt-6.3-astra|fast|short": {
+      "input": 16,
+      "cache": 0.8,
+      "write": 20,
+      "write_long": 40,
+      "output": 80
+    },
+    "gpt-6.3-astra|fast|long": {
+      "input": 32,
+      "cache": 1.6,
+      "write": 40,
+      "write_long": 80,
+      "output": 120
+    },
+    "gpt-6.3-astra|batch|short": {
+      "input": 4,
+      "cache": 0.2,
+      "write": 5,
+      "write_long": 10,
+      "output": 20
+    },
+    "gpt-6.3-astra|batch|long": {
+      "input": 8,
+      "cache": 0.4,
+      "write": 10,
+      "write_long": 20,
+      "output": 30
+    },
     "gpt-6.2-astra|batch|long": {
       "input": 8.0,
       "cache": 0.4,
@@ -892,60 +934,60 @@
       "write_long": 0.5
     },
     "gpt-5.6-sol|batch|long": {
-      "input": 4.0,
-      "cache": 0.4,
-      "write": 5.0,
-      "output": 15.0,
-      "write_long": 10.0
+      "input": 5.0,
+      "cache": 0.5,
+      "write": 6.25,
+      "output": 22.5,
+      "write_long": 12.5
     },
     "gpt-5.6-sol|batch|short": {
-      "input": 2.0,
-      "cache": 0.2,
-      "write": 2.5,
-      "output": 10.0,
-      "write_long": 5.0
+      "input": 2.5,
+      "cache": 0.25,
+      "write": 3.125,
+      "output": 15.0,
+      "write_long": 6.25
     },
     "gpt-5.6-sol|fast|long": {
-      "input": 16.0,
-      "cache": 1.6,
-      "write": 20.0,
-      "output": 60.0,
-      "write_long": 40.0
+      "input": 20.0,
+      "cache": 2.0,
+      "write": 25.0,
+      "output": 90.0,
+      "write_long": 50.0
     },
     "gpt-5.6-sol|fast|short": {
-      "input": 8.0,
-      "cache": 0.8,
-      "write": 10.0,
-      "output": 40.0,
-      "write_long": 20.0
+      "input": 10.0,
+      "cache": 1.0,
+      "write": 12.5,
+      "output": 60.0,
+      "write_long": 25.0
     },
     "gpt-5.6-sol|flex|long": {
-      "input": 4.0,
-      "cache": 0.4,
-      "write": 5.0,
-      "output": 15.0,
-      "write_long": 10.0
+      "input": 5.0,
+      "cache": 0.5,
+      "write": 6.25,
+      "output": 22.5,
+      "write_long": 12.5
     },
     "gpt-5.6-sol|flex|short": {
-      "input": 2.0,
-      "cache": 0.2,
-      "write": 2.5,
-      "output": 10.0,
-      "write_long": 5.0
+      "input": 2.5,
+      "cache": 0.25,
+      "write": 3.125,
+      "output": 15.0,
+      "write_long": 6.25
     },
     "gpt-5.6-sol|standard|long": {
-      "input": 8.0,
-      "cache": 0.8,
-      "write": 10.0,
-      "output": 30.0,
-      "write_long": 20.0
+      "input": 10.0,
+      "cache": 1.0,
+      "write": 12.5,
+      "output": 45.0,
+      "write_long": 25.0
     },
     "gpt-5.6-sol|standard|short": {
-      "input": 4.0,
-      "cache": 0.4,
-      "write": 5.0,
-      "output": 20.0,
-      "write_long": 10.0
+      "input": 5.0,
+      "cache": 0.5,
+      "write": 6.25,
+      "output": 30.0,
+      "write_long": 12.5
     },
     "gpt-5.6-sol|ultrafast|long": {
       "input": 8.0,
@@ -1583,6 +1625,62 @@
       "write": null,
       "output": 4.4,
       "write_long": null
+    },
+    "gpt-6.1-terra|standard|short": {
+      "input": 1.0,
+      "cache": 0.05,
+      "write": 1.25,
+      "output": 5.0,
+      "write_long": 2.5
+    },
+    "gpt-6.1-terra|standard|long": {
+      "input": 2.0,
+      "cache": 0.1,
+      "write": 2.5,
+      "output": 7.5,
+      "write_long": 5.0
+    },
+    "gpt-6.1-terra|fast|short": {
+      "input": 2.0,
+      "cache": 0.1,
+      "write": 2.5,
+      "output": 10.0,
+      "write_long": 5.0
+    },
+    "gpt-6.1-terra|fast|long": {
+      "input": 4.0,
+      "cache": 0.2,
+      "write": 5.0,
+      "output": 15.0,
+      "write_long": 10.0
+    },
+    "gpt-6.1-terra|batch|short": {
+      "input": 0.5,
+      "cache": 0.025,
+      "write": 0.625,
+      "output": 2.5,
+      "write_long": 1.25
+    },
+    "gpt-6.1-terra|batch|long": {
+      "input": 1.0,
+      "cache": 0.05,
+      "write": 1.25,
+      "output": 3.75,
+      "write_long": 2.5
+    },
+    "gpt-6.1-terra|flex|short": {
+      "input": 0.5,
+      "cache": 0.025,
+      "write": 0.625,
+      "output": 2.5,
+      "write_long": 1.25
+    },
+    "gpt-6.1-terra|flex|long": {
+      "input": 1.0,
+      "cache": 0.05,
+      "write": 1.25,
+      "output": 3.75,
+      "write_long": 2.5
     }
   },
   "retained": [
@@ -1596,5 +1694,65 @@
     "gpt-rosalind-discovery|ultrafast|short",
     "gpt-rosalind-research|ultrafast|short"
   ],
-  "schema_version": 2
+  "schema_version": 2,
+  "revisions": {
+    "1798675200": {
+      "gpt-5.6-sol|standard|short": {
+        "input": 4.0,
+        "cache": 0.4,
+        "write": 5.0,
+        "output": 20.0,
+        "write_long": 10.0
+      },
+      "gpt-5.6-sol|standard|long": {
+        "input": 8.0,
+        "cache": 0.8,
+        "write": 10.0,
+        "output": 30.0,
+        "write_long": 20.0
+      },
+      "gpt-5.6-sol|fast|short": {
+        "input": 8.0,
+        "cache": 0.8,
+        "write": 10.0,
+        "output": 40.0,
+        "write_long": 20.0
+      },
+      "gpt-5.6-sol|fast|long": {
+        "input": 16.0,
+        "cache": 1.6,
+        "write": 20.0,
+        "output": 60.0,
+        "write_long": 40.0
+      },
+      "gpt-5.6-sol|batch|short": {
+        "input": 2.0,
+        "cache": 0.2,
+        "write": 2.5,
+        "output": 10.0,
+        "write_long": 5.0
+      },
+      "gpt-5.6-sol|batch|long": {
+        "input": 4.0,
+        "cache": 0.4,
+        "write": 5.0,
+        "output": 15.0,
+        "write_long": 10.0
+      },
+      "gpt-5.6-sol|flex|short": {
+        "input": 2.0,
+        "cache": 0.2,
+        "write": 2.5,
+        "output": 10.0,
+        "write_long": 5.0
+      },
+      "gpt-5.6-sol|flex|long": {
+        "input": 4.0,
+        "cache": 0.4,
+        "write": 5.0,
+        "output": 15.0,
+        "write_long": 10.0
+      }
+    }
+  }
 }

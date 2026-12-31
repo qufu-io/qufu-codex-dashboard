@@ -1,3 +1,7 @@
+## Measurement release 1.2.3
+
+The response ledger records model/role provenance and reconciles legacy overlaps using explicit evidence. Weekly calibration uses response-time API equivalents, a frozen comparison tariff and reset-cohort holdouts. Native account activity and optional thread usage have separate diagnostics. Older observations and chart caches are retained. Missing rollouts, unknown served models and off-device account activity limit retrospective attribution. Synthetic panel and chart screenshots matched 1.2.2 with the version field masked. See [measurement notes](MEASUREMENTS.md).
+
 # Task checkpoint — 2026-10-29
 
 ## Current outcome

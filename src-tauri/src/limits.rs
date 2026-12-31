@@ -1,4 +1,5 @@
 use crate::data;
+mod weekly;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
@@ -11,6 +12,7 @@ use std::{
     hash::{Hash, Hasher},
     io::Read,
 };
+pub use weekly::period_report;
 
 #[derive(Clone, Debug)]
 struct Sample {
@@ -530,260 +532,75 @@ fn account_estimate(samples: &[Sample], points: &[Point], quota: &Value, key: &s
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SolBasis {
-    #[cfg(test)]
-    Strict,
-    Review54,
-}
-impl SolBasis {
-    fn id(self) -> &'static str {
-        match self {
-            #[cfg(test)]
-            Self::Strict => "sol-6.2-api-short-v1",
-            Self::Review54 => "sol-6.2-api-short-review54-scalar-v1",
-        }
-    }
-    fn review_proxy(self) -> Option<&'static str> {
-        match self {
-            #[cfg(test)]
-            Self::Strict => None,
-            Self::Review54 => Some("gpt-5.4"),
-        }
-    }
-}
-fn fit_scalar(rows: &[&Interval]) -> Model {
-    Model {
-        common: fit_coefficients(rows, false),
-        groups: BTreeMap::new(),
-        regression: false,
-    }
-}
-
-fn sol_intervals(rows: Vec<Interval>, basis: SolBasis) -> (Vec<Interval>, usize) {
-    let observed = rows.len();
-    let mut accepted = Vec::new();
-    for mut row in rows {
-        let mut x = [0.; 3];
-        let mut normalized = BTreeMap::new();
-        for (group, raw) in &row.groups {
-            let mut fields = group.split('|');
-            let model = fields.next().unwrap_or("");
-            let tier = fields.next().unwrap_or("");
-            let model = if model.eq_ignore_ascii_case("codex-auto-review")
-                && crate::pricing::normalize_tier(tier) == "standard"
-            {
-                basis.review_proxy().unwrap_or(model)
-            } else {
-                model
-            };
-            let Some(eq) = crate::pricing::sol_short_equivalent(model, tier, *raw) else {
-                break;
-            };
-            for j in 0..3 {
-                x[j] += eq[j];
-            }
-            normalized.insert(group.clone(), eq);
-        }
-        // Omitting a model while keeping the entire official delta would
-        // incorrectly attribute its quota consumption to the known models.
-        if normalized.len() != row.groups.len() || x.iter().sum::<f64>() <= 0. {
-            continue;
-        }
-        row.x = x;
-        row.groups = normalized;
-        accepted.push(row);
-    }
-    (accepted, observed)
-}
-
-fn sol_fit(rows: &[Interval], observed: usize, at: i64, percent: f64, basis: SolBasis) -> Value {
-    let hi = rows.partition_point(|r| r.at <= at);
-    let rows = &rows[hi.saturating_sub(240)..hi];
-    let mut result = json!({
-        "basis": basis.id(), "capacity": null, "used": null, "reviewProxy": basis.review_proxy(),
-        "proxyIntervals": if basis.review_proxy().is_some() { rows.iter().filter(|r| r.groups.keys().any(|key| key.split('|').next().is_some_and(|name| name.eq_ignore_ascii_case("codex-auto-review")))).count() } else { 0 },
-        "intervals": rows.len(), "observedIntervals": observed,
-        "resets": rows.iter().map(|r| r.reset).collect::<BTreeSet<_>>().len(),
-        "weights": null, "reliability": "insufficient", "method": if basis == SolBasis::Review54 { "fixed-price-scalar" } else { "initial-ratio" },
-        "identifiable": false, "validationCount": 0, "percent": percent,
-    });
-    if rows.is_empty() {
-        return result;
-    }
-    let refs = rows.iter().collect::<Vec<_>>();
-    let (model, (typical, p90, count)) = match basis {
-        #[cfg(test)]
-        SolBasis::Strict => {
-            let m = fit(&refs);
-            let metrics = validation(rows, m.regression);
-            (m, metrics)
-        }
-        SolBasis::Review54 => (
-            fit_scalar(&refs),
-            validation_with(rows, false, 1, fit_scalar),
-        ),
-    };
-    let enough_cohorts = rows.iter().map(|r| r.reset).collect::<BTreeSet<_>>().len() >= 3;
-    result["medianErrorPercent"] = json!(typical);
-    result["p90ErrorPercent"] = json!(p90);
-    result["validationCount"] = json!(count);
-    result["weights"] = json!(model.common.map(|c| c / 100_000.));
-    result["identifiable"] = json!(model.regression);
-    if model.regression {
-        result["method"] = json!("robust-ridge-independent");
-    }
-    let unstable = typical.is_some_and(|v| v > 35.) || p90.is_some_and(|v| v > 100.);
-    let capacity = 100. * 100_000. / model.common[0];
-    if capacity.is_finite() && (1. ..=1e13).contains(&capacity) {
-        if !unstable {
-            result["capacity"] = json!(capacity);
-            result["used"] = json!(capacity * percent / 100.);
-        }
-        let mix = rows.iter().fold([0.; 3], |mut sum, r| {
-            for j in 0..3 {
-                sum[j] += r.x[j];
-            }
-            sum
-        });
-        if let Some(raw) = projected_raw_capacity(&model.common, &mix) {
-            if let Some(usd) = crate::pricing::quota_short_usd(
-                crate::pricing::QUOTA_REFERENCE_MODEL,
-                "standard",
-                mix,
-            ) {
-                let usd_capacity = raw * usd / mix.iter().sum::<f64>();
-                result["apiUsdCapacity"] = json!(usd_capacity);
-                result["apiUsdUsed"] = json!(usd_capacity * percent / 100.);
-                result["usdProvisional"] = json!(unstable);
-            }
-        }
-        result["reliability"] = json!(if count < 8
-            || match basis {
-                #[cfg(test)]
-                SolBasis::Strict => !model.regression,
-                SolBasis::Review54 => !enough_cohorts,
-            } {
-            "learning"
-        } else if observed > hi || typical.is_some_and(|v| v > 20.) || p90.is_some_and(|v| v > 50.)
-        {
-            "limited"
-        } else {
-            "validated"
-        });
-    }
-    if unstable {
-        result["reliability"] = json!("unstable");
-    }
-    result
-}
-
-fn account_display_estimate(
-    samples: &[Sample],
-    points: &[Point],
-    quota: &Value,
-    key: &str,
-) -> Value {
-    let mut raw = account_estimate(samples, points, quota, key);
+fn account_display_estimate(data: &Observations, quota: &Value, key: &str) -> Value {
+    let mut raw = account_estimate(&data.samples, &data.points, quota, key);
     if raw.is_object() && raw["windowMinutes"] == 10080 {
-        let scope = quota["value"]["account_key"].as_str().unwrap_or("");
-        let limit = quota["value"]["limit_id"].as_str().unwrap_or("");
-        let plan = quota["value"]["plan_type"]
-            .as_str()
-            .filter(|p| !p.is_empty());
-        let at = quota["at"].as_i64().unwrap_or(0);
-        if !scope.is_empty() && !limit.is_empty() && plan.is_some() {
-            let past: Vec<_> = points
-                .iter()
-                .filter(|p| {
-                    p.scope == scope && p.limit == limit && p.at <= at && p.plan.as_deref() == plan
-                })
-                .cloned()
-                .collect();
-            let all = intervals_with_threshold(samples, &past, 10080, plan, 3.);
-            let (rows, count) = sol_intervals(all, SolBasis::Review54);
-            raw["solEquivalent"] = sol_fit(
-                &rows,
-                count,
-                at,
-                raw["percent"].as_f64().unwrap_or(0.),
-                SolBasis::Review54,
-            );
+        let value = &quota["value"];
+        if let (Some(scope), Some(plan), Some(limit), Some(at), Some(reset), Some(percent)) = (
+            value["account_key"].as_str(),
+            value["plan_type"].as_str(),
+            value["limit_id"].as_str(),
+            quota["at"].as_i64(),
+            value[key]["resets_at"].as_i64(),
+            value[key]["used_percent"].as_f64(),
+        ) {
+            let rows = weekly::observations(&data.calls, &data.points, scope, plan, limit);
+            let projection = weekly::fit(&rows, at, reset, percent);
+            apply_weekly_projection(&mut raw, &projection);
+            raw["solEquivalent"] = projection;
         }
     }
     raw
 }
 
-fn sol_daily_history(
-    data: &Observations,
-    scope: &str,
-    saved: &[Value],
-    basis: SolBasis,
-) -> Vec<Value> {
+fn apply_weekly_projection(fit: &mut Value, projection: &Value) {
+    fit["rawCapacity"] = projection["capacity"].clone();
+    fit["rawUsed"] = projection["used"].clone();
+    fit["rawCapacityBasis"] = json!("observed-eligible-response-mix-v2");
+    fit["calibrationMode"] = json!(weekly::METHOD);
+    fit["method"] = json!(weekly::METHOD);
+    fit["identifiable"] =
+        json!(projection["reliability"] == "limited" && projection["capacity"].is_number());
+    fit["approximate"] = json!(projection["capacity"].is_number());
+    for key in ["capacity", "used", "weights"] {
+        fit[key] = Value::Null;
+    }
+    for key in [
+        "intervals",
+        "resets",
+        "reliability",
+        "validationCount",
+        "medianErrorPercent",
+        "p90ErrorPercent",
+        "apiUsdCapacity",
+        "apiUsdUsed",
+    ] {
+        fit[key] = projection[key].clone();
+    }
+}
+
+fn weekly_daily_history(data: &Observations, scope: &str, saved: &[Value]) -> Vec<Value> {
     let mut cohorts = BTreeMap::new();
-    let mut checkpoints = BTreeMap::new();
-    for saved in saved {
-        let (Some(at), Some(plan), Some(limit), Some(reset)) = (
-            saved["at"].as_i64(),
-            saved["plan"].as_str(),
-            saved["limitId"].as_str(),
-            saved["reset"].as_i64(),
+    let mut result = Vec::new();
+    for point in saved {
+        let (Some(plan), Some(limit), Some(at), Some(reset), Some(percent)) = (
+            point["plan"].as_str(),
+            point["limitId"].as_str(),
+            point["at"].as_i64(),
+            point["reset"].as_i64(),
+            point["percent"].as_f64(),
         ) else {
             continue;
         };
-        if plan.is_empty() || limit.is_empty() {
-            continue;
+        let rows = cohorts
+            .entry((plan, limit))
+            .or_insert_with(|| weekly::observations(&data.calls, &data.points, scope, plan, limit));
+        let mut value = weekly::fit(rows, at, reset, percent);
+        for key in ["at", "plan", "limitId", "reset", "epoch"] {
+            value[key] = point[key].clone();
         }
-        let Some(at_date) = chrono::DateTime::from_timestamp(at, 0) else {
-            continue;
-        };
-        let day = at_date.with_timezone(&chrono::Local).date_naive();
-        // Daily points plus the earliest and latest saved records on each
-        // split reset window, to show the boundary without replaying every poll.
-        let entry = checkpoints
-            .entry((plan, limit, day, reset))
-            .or_insert((saved, saved));
-        entry.1 = saved;
+        result.push(value);
     }
-    let mut result = Vec::new();
-    for ((plan, limit, _, _), (first, last)) in checkpoints {
-        let (rows, original) = cohorts.entry((plan, limit)).or_insert_with(|| {
-            let points: Vec<_> = data
-                .points
-                .iter()
-                .filter(|p| p.scope == scope && p.limit == limit && p.plan.as_deref() == Some(plan))
-                .cloned()
-                .collect();
-            let all = intervals_with_threshold(&data.samples, &points, 10080, Some(plan), 3.);
-            let timestamps: Vec<_> = all.iter().map(|r| r.at).collect();
-            let (accepted, _) = sol_intervals(all, basis);
-            (accepted, timestamps)
-        });
-        for point in [first, last] {
-            if let (Some(at), Some(percent)) = (point["at"].as_i64(), point["percent"].as_f64()) {
-                let mut value = sol_fit(
-                    rows,
-                    original.partition_point(|t| *t <= at),
-                    at,
-                    percent,
-                    basis,
-                );
-                value["at"] = json!(at);
-                value["plan"] = json!(plan);
-                value["limitId"] = json!(limit);
-                value["reset"] = point["reset"].clone();
-                value["epoch"] = point["epoch"].clone();
-                result.push(value);
-            }
-        }
-    }
-    result.sort_by_key(|value| value["at"].as_i64());
-    result.dedup_by(|a, b| {
-        a["at"] == b["at"]
-            && a["plan"] == b["plan"]
-            && a["limitId"] == b["limitId"]
-            && a["reset"] == b["reset"]
-    });
     result
 }
 
@@ -918,8 +735,15 @@ impl Store {
             CREATE TABLE IF NOT EXISTS account_calibrations(at INTEGER NOT NULL,minutes INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,data TEXT NOT NULL,scope TEXT NOT NULL,PRIMARY KEY(at,minutes,plan,limit_id,scope));
             CREATE INDEX IF NOT EXISTS chart_source_calibrations ON account_calibrations(scope,minutes,at);
             CREATE INDEX IF NOT EXISTS chart_source_points ON account_points(scope,minutes,at);
-            CREATE TABLE IF NOT EXISTS chart_accounts(scope TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS chart_daily(scope TEXT NOT NULL,minutes INTEGER NOT NULL,day INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,at INTEGER NOT NULL,fit TEXT NOT NULL,sol TEXT,PRIMARY KEY(scope,minutes,day,plan,limit_id));").map_err(|e|e.to_string())?;
+            CREATE TABLE IF NOT EXISTS chart_accounts_v2(scope TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS chart_daily_v2(scope TEXT NOT NULL,minutes INTEGER NOT NULL,day INTEGER NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,at INTEGER NOT NULL,fit TEXT NOT NULL,sol TEXT,PRIMARY KEY(scope,minutes,day,plan,limit_id));").map_err(|e|e.to_string())?;
+        weekly::migrate(&c).map_err(|e| e.to_string())?;
+        c.execute_batch("CREATE TRIGGER IF NOT EXISTS chart_late_evidence_v2 AFTER INSERT ON response_evidence_v2
+            WHEN EXISTS(SELECT 1 FROM chart_accounts_v2) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v2)
+            BEGIN DELETE FROM chart_accounts_v2 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;
+            CREATE TRIGGER IF NOT EXISTS chart_corrected_evidence_v2 AFTER UPDATE OF complete,eligible,model_source ON response_evidence_v2
+            WHEN EXISTS(SELECT 1 FROM chart_accounts_v2) AND NEW.at/86400 < (SELECT MAX(day) FROM chart_daily_v2)
+            BEGIN DELETE FROM chart_accounts_v2 WHERE scope IN (SELECT scope FROM account_ticks WHERE at BETWEEN NEW.at-90 AND NEW.at+90); END;").map_err(|e|e.to_string())?;
         Ok(Self { connection: c })
     }
     fn point(&self, at: i64, q: &Value) -> Result<(), String> {
@@ -1011,7 +835,7 @@ impl Store {
         reader: &mut data::Reader,
         quota: &Value,
     ) -> Result<Observations, String> {
-        let (threads, _) = reader.catalog()?;
+        let threads = reader.ledger_catalog()?;
         let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
         let mut historical = Vec::new();
         let mut unreadable = 0;
@@ -1036,7 +860,7 @@ impl Store {
                         && fingerprint(&path, length as u64).as_ref() == Some(&head)
                     {
                         if let Ok(state) = serde_json::from_str::<Value>(&state) {
-                            if state["cursorVersion"] == 2 {
+                            if state["cursorVersion"] == 3 {
                                 reader.cache.insert(
                                     thread.id.clone(),
                                     data::Rollout::restore_cursor(&state),
@@ -1053,7 +877,9 @@ impl Store {
             let Some(r) = reader.cache.get_mut(&thread.id) else {
                 continue;
             };
+            weekly::record_project(&transaction, &thread, r).map_err(|e| e.to_string())?;
             for s in &r.window_samples {
+                weekly::record_call(&transaction, &thread, s).map_err(|e| e.to_string())?;
                 if s.usage.cache_missing || s.usage.cache > s.usage.input || s.at <= 0 {
                     continue;
                 }
@@ -1072,13 +898,6 @@ impl Store {
                         ],
                     )
                     .map_err(|e| e.to_string())?;
-            }
-            for sample in r
-                .window_samples
-                .iter()
-                .filter(|s| s.id.starts_with("response:"))
-            {
-                transaction.execute("INSERT OR IGNORE INTO usage_superseded SELECT id,?1 FROM usage WHERE thread=?2 AND id LIKE 'legacy:%' AND at=?3 AND noncached=?4 AND cached=?5 AND output=?6 AND id NOT IN (SELECT id FROM usage_superseded) AND NOT EXISTS (SELECT 1 FROM usage_superseded WHERE by_id=?1) ORDER BY id LIMIT 1",params![sample.id,thread.id,sample.at,sample.usage.input.saturating_sub(sample.usage.cache) as f64,sample.usage.cache as f64,sample.usage.output as f64]).map_err(|e|e.to_string())?;
             }
             for turn in r.turns.turns.values() {
                 transaction.execute("INSERT INTO turn_measurements VALUES(?1,?2,?3,?4) ON CONFLICT(thread,id) DO UPDATE SET data=excluded.data,updated=excluded.updated WHERE turn_measurements.data!=excluded.data",params![thread.id,turn.id,serde_json::to_string(turn).map_err(|e|e.to_string())?,chrono::Utc::now().timestamp()]).map_err(|e|e.to_string())?;
@@ -1119,6 +938,7 @@ impl Store {
             r.window_samples.clear();
             r.quota_history.clear();
         }
+        weekly::refresh_prices(&self.connection).map_err(|e| e.to_string())?;
         let mut data = self.load(unreadable)?;
         data.estimates = self.save_calibration(&data, quota)?;
         Ok(data)
@@ -1135,7 +955,7 @@ impl Store {
                 let mut v = if scope.is_empty() {
                     estimate(&data.samples, &data.points, w, plan, at)
                 } else {
-                    account_display_estimate(&data.samples, &data.points, quota, key)
+                    account_display_estimate(data, quota, key)
                 };
                 if !v.is_object() {
                     continue;
@@ -1284,7 +1104,7 @@ impl Store {
     }
     fn load_connection(connection: &Connection, unreadable: usize) -> Result<Observations, String> {
         let mut query = connection
-            .prepare("SELECT u.id,u.at,COALESCE(m.raw_model,u.model),u.tier,u.noncached,u.cached,u.output,COALESCE(m.effort,'') FROM usage u LEFT JOIN usage_metadata m ON m.id=u.id WHERE u.id NOT IN (SELECT id FROM usage_superseded) ORDER BY u.at,u.id")
+            .prepare("SELECT u.id,u.at,COALESCE(m.raw_model,u.model),u.tier,u.noncached,u.cached,u.output,COALESCE(m.effort,'') FROM usage u LEFT JOIN usage_metadata m ON m.id=u.id WHERE NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id AND NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id)) ORDER BY u.at,u.id")
             .map_err(|e| e.to_string())?;
         let samples: Vec<Sample> = query
             .query_map([], |r| {
@@ -1328,7 +1148,9 @@ impl Store {
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
+        let calls = weekly::load_calls(connection).map_err(|e| e.to_string())?;
         Ok(Observations {
+            calls,
             samples,
             points,
             unreadable,
@@ -1337,10 +1159,93 @@ impl Store {
     }
 }
 struct Observations {
+    calls: Vec<weekly::Call>,
     samples: Vec<Sample>,
     points: Vec<Point>,
     unreadable: usize,
     estimates: Value,
+}
+
+/// Opt-in local audit of a SQLite backup. The historical account ledger remains read-only;
+/// recovered rollout provenance and deduplication indexes live only in this in-memory overlay.
+pub fn replay_weekly_backup(path: &Path, cutoff: i64) -> Result<Value, String> {
+    if !path.is_file() || cutoff <= 0 {
+        return Err("Expected a quota backup and a positive Unix cutoff".into());
+    }
+    let source = path.canonicalize().map_err(|e| e.to_string())?;
+    let mut wal = source.as_os_str().to_owned();
+    wal.push("-wal");
+    let active = std::env::var_os("APPDATA").and_then(|p| {
+        PathBuf::from(p)
+            .join("com.qufu.codexdashboard/quota-learning.sqlite3")
+            .canonicalize()
+            .ok()
+    });
+    if active.as_ref() == Some(&source) || std::fs::metadata(wal).is_ok_and(|m| m.len() > 0) {
+        return Err(
+            "Replay requires a completed SQLite backup, outside the active database".into(),
+        );
+    }
+    let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    let mut uri = tauri::Url::from_file_path(source).map_err(|_| "Invalid backup path")?;
+    uri.query_pairs_mut()
+        .append_pair("mode", "ro")
+        .append_pair("immutable", "1");
+    db.execute("ATTACH DATABASE ?1 AS frozen", [uri.as_str()])
+        .map_err(|e| e.to_string())?;
+    weekly::migrate(&db).map_err(|e| e.to_string())?;
+    let (scope,plan,limit,reset,percent,at):(String,String,String,i64,f64,i64)=db.query_row("SELECT scope,plan,limit_id,reset,percent,at FROM frozen.account_points WHERE minutes=10080 AND at<=?1 ORDER BY at DESC LIMIT 1",[cutoff],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).map_err(|e|e.to_string())?;
+    let mut reader = data::Reader::new();
+    let threads = reader.ledger_catalog()?;
+    let thread_count = threads.len();
+    let mut missing = 0;
+    for thread in threads {
+        match reader.read_thread(&thread) {
+            Ok(r) => {
+                weekly::record_project(&db, &thread, r).map_err(|e| e.to_string())?;
+                for sample in r.window_samples.iter().filter(|s| s.at <= cutoff) {
+                    weekly::record_call(&db, &thread, sample).map_err(|e| e.to_string())?;
+                }
+            }
+            Err(_) => missing += 1,
+        }
+        reader.cache.remove(&thread.id);
+    }
+    let data = Store::load_connection(&db, missing)?;
+    let rows = weekly::observations(&data.calls, &data.points, &scope, &plan, &limit);
+    let estimate = weekly::fit(&rows, at, reset, percent);
+    let mut dated_estimate = estimate.clone();
+    dated_estimate["at"] = json!(at);
+    dated_estimate["plan"] = json!(plan);
+    db.execute_batch(
+        "CREATE TEMP TABLE chart_daily_v2(at INTEGER,minutes INTEGER,scope TEXT,sol TEXT)",
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "INSERT INTO temp.chart_daily_v2 VALUES(?1,10080,?2,?3)",
+        params![at, scope, dated_estimate.to_string()],
+    )
+    .map_err(|e| e.to_string())?;
+    let end = cutoff.checked_add(1).ok_or("Invalid cutoff")?;
+    let mut period =
+        weekly::summarize_period(&db, &scope, end - 604800, end).map_err(|e| e.to_string())?;
+    let project_count = period
+        .as_object_mut()
+        .and_then(|p| p.remove("projects"))
+        .and_then(|p| p.as_object().map(|v| v.len()));
+    period["projectCount"] = json!(project_count);
+    let reasons: Vec<(String, String, i64)> = {
+        let mut q=db.prepare("SELECT role,model_source,count(*) FROM response_evidence_v2 GROUP BY 1,2 ORDER BY 1,2").map_err(|e|e.to_string())?;
+        let matched = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        matched
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    Ok(
+        json!({"cutoff":cutoff,"at":at,"estimate":estimate,"trailingSevenDaysObserved":period,"catalogThreads":thread_count,"unreadableRollouts":missing,"uniqueLedgerRowsAtCutoff":data.calls.partition_point(|s|s.at<=cutoff),"provenanceCounts":reasons}),
+    )
 }
 
 fn store_chart_fit(
@@ -1354,9 +1259,9 @@ fn store_chart_fit(
     let plan = fit["plan"].as_str().unwrap_or("");
     let limit = fit["limitId"].as_str().unwrap_or("");
     db.execute(
-        "INSERT INTO chart_daily VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO chart_daily_v2 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(scope,minutes,day,plan,limit_id) DO UPDATE SET
-           at=excluded.at,fit=excluded.fit,sol=excluded.sol WHERE excluded.at>=chart_daily.at",
+           at=excluded.at,fit=excluded.fit,sol=excluded.sol WHERE excluded.at>=chart_daily_v2.at",
         params![
             scope,
             minutes,
@@ -1374,7 +1279,7 @@ fn store_chart_fit(
 fn rebuild_chart_cache(db: &Connection, scope: &str, data: &Observations) -> Result<(), String> {
     let ready = db
         .query_row(
-            "SELECT 1 FROM chart_accounts WHERE scope=?1",
+            "SELECT 1 FROM chart_accounts_v2 WHERE scope=?1",
             [scope],
             |_| Ok(()),
         )
@@ -1426,27 +1331,21 @@ fn rebuild_chart_cache(db: &Connection, scope: &str, data: &Observations) -> Res
             fit["limitId"].to_string(),
         )
     };
-    let sol: BTreeMap<_, _> = sol_daily_history(data, scope, &weekly, SolBasis::Review54)
+    let sol: BTreeMap<_, _> = weekly_daily_history(data, scope, &weekly)
         .into_iter()
         .map(|fit| (key(&fit), fit))
         .collect();
     let transaction = db.unchecked_transaction().map_err(|e| e.to_string())?;
-    for (minutes, fit) in saved {
-        store_chart_fit(
-            &transaction,
-            scope,
-            minutes,
-            &fit,
-            if minutes == 10080 {
-                sol.get(&key(&fit))
-            } else {
-                None
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    for (minutes, mut fit) in saved {
+        let projection = (minutes == 10080).then(|| sol.get(&key(&fit))).flatten();
+        if minutes == 10080 {
+            apply_weekly_projection(&mut fit, projection.unwrap_or(&Value::Null));
+        }
+        store_chart_fit(&transaction, scope, minutes, &fit, projection)
+            .map_err(|e| e.to_string())?;
     }
     transaction
-        .execute("INSERT INTO chart_accounts VALUES(?1)", [scope])
+        .execute("INSERT INTO chart_accounts_v2 VALUES(?1)", [scope])
         .map_err(|e| e.to_string())?;
     transaction.commit().map_err(|e| e.to_string())
 }
@@ -1655,7 +1554,7 @@ impl Estimator {
         let Some(scope) = scope else {
             return Ok(json!({"fits":[],"points":[],"accountVerified":false}));
         };
-        let mut q=c.prepare("SELECT fit,sol FROM chart_daily WHERE minutes=?1 AND scope=?2 ORDER BY at,plan,limit_id").map_err(|e|e.to_string())?;
+        let mut q=c.prepare("SELECT fit,sol FROM chart_daily_v2 WHERE minutes=?1 AND scope=?2 ORDER BY at,plan,limit_id").map_err(|e|e.to_string())?;
         let rows = q
             .query_map(params![minutes, scope], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -1672,7 +1571,9 @@ impl Estimator {
                 sol_fits.push(sol);
             }
         }
-        let mut q=c.prepare("WITH limits AS (
+        let mut q = c
+            .prepare(
+                "WITH limits AS (
             SELECT MIN(at) first, MAX(at) last, MIN(printf('%020.9f:%020d',percent,at)) low,
                    MAX(printf('%020.9f:%020d',percent,at)) high
             FROM account_points WHERE minutes=?1 AND scope=?2 GROUP BY at/3600,plan,limit_id
@@ -1682,14 +1583,16 @@ impl Estimator {
             UNION SELECT CAST(substr(high,22) AS INTEGER) FROM limits
           ) SELECT p.at,p.reset,p.percent,p.plan,p.limit_id,p.epoch
           FROM times t CROSS JOIN account_points p INDEXED BY chart_source_points
-          ON p.at=t.at AND p.minutes=?1 AND p.scope=?2 ORDER BY p.at").map_err(|e|e.to_string())?;
+          ON p.at=t.at AND p.minutes=?1 AND p.scope=?2 ORDER BY p.at",
+            )
+            .map_err(|e| e.to_string())?;
         let rows=q.query_map(params![minutes,scope],|r|Ok(json!({"at":r.get::<_,i64>(0)?,"reset":r.get::<_,i64>(1)?,"percent":r.get::<_,f64>(2)?,"plan":r.get::<_,String>(3)?,"limitId":r.get::<_,String>(4)?,"epoch":r.get::<_,i64>(5)?}))).map_err(|e|e.to_string())?;
         let points = rows
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         let preparing = c
             .query_row(
-                "SELECT 1 FROM chart_accounts WHERE scope=?1",
+                "SELECT 1 FROM chart_accounts_v2 WHERE scope=?1",
                 [scope],
                 |_| Ok(()),
             )
@@ -1741,6 +1644,16 @@ impl Estimator {
             let mut estimate = scan.estimates[previous_key].clone();
             if !estimate.is_object() {
                 continue;
+            }
+            if window["window_minutes"] == 10080
+                && (window["resets_at"] != previous[previous_key]["resets_at"]
+                    || percent >= 100.
+                    || previous[previous_key]["used_percent"]
+                        .as_f64()
+                        .is_some_and(|old| percent < old || percent - old >= 5.))
+            {
+                apply_weekly_projection(&mut estimate, &json!({"reliability":"insufficient"}));
+                estimate["solEquivalent"] = Value::Null;
             }
             for (capacity, used) in [
                 ("capacity", "used"),
@@ -1801,6 +1714,7 @@ mod tests {
         let store = Store::open(&directory.join("quota-learning.sqlite3")).unwrap();
         let db = &store.connection;
         let observations = Observations {
+            calls: Vec::new(),
             samples: vec![],
             points: vec![],
             unreadable: 0,
@@ -1854,142 +1768,6 @@ mod tests {
         );
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn unstable_weekly_fit_retains_only_the_provisional_dollar_projection() {
-        let rows: Vec<_> = (0..24)
-            .map(|i| {
-                let cohort = i / 6;
-                let at = (cohort + 1) * 10000 + i * 100;
-                Interval {
-                    at,
-                    start: at - 60,
-                    reset: (cohort + 2) * 10000,
-                    x: [300., 100., 50.],
-                    groups: BTreeMap::from([(
-                        "gpt-6.2-sol|standard|medium".into(),
-                        [300., 100., 50.],
-                    )]),
-                    percent: if cohort % 2 == 0 { 3. } else { 30. },
-                    weight: 1.,
-                }
-            })
-            .collect();
-        let fit = sol_fit(&rows, rows.len(), 50000, 60., SolBasis::Review54);
-        assert_eq!(fit["reliability"], "unstable");
-        assert!(fit["capacity"].is_null());
-        assert_eq!(fit["usdProvisional"], true);
-        let capacity = fit["apiUsdCapacity"].as_f64().unwrap();
-        assert!(capacity > 0.);
-        assert!((fit["apiUsdUsed"].as_f64().unwrap() / capacity - 0.6).abs() < 1e-9);
-    }
-
-    #[test]
-    fn sol_basis_excludes_partial_intervals_and_replays_without_future_evidence() {
-        let point = |at, groups: BTreeMap<String, [f64; 3]>| Interval {
-            at,
-            start: at - 60,
-            reset: 600,
-            x: [100.; 3],
-            groups,
-            percent: 3.,
-            weight: 1.,
-        };
-        let standard = |model: &str| format!("{model}|standard|medium");
-        let rows = vec![
-            point(100, BTreeMap::from([(standard("gpt-6.1-sol"), [100.; 3])])),
-            point(
-                200,
-                BTreeMap::from([
-                    (standard("gpt-6.1-sol"), [100.; 3]),
-                    (standard("codex-auto-review"), [10.; 3]),
-                ]),
-            ),
-            point(300, BTreeMap::from([(standard("gpt-6-astra"), [100.; 3])])),
-        ];
-        let (normalized, observed) = sol_intervals(rows.clone(), SolBasis::Strict);
-        let (proxy, _) = sol_intervals(rows, SolBasis::Review54);
-        assert_eq!(proxy.len(), 3);
-        assert_eq!(proxy[1].x, [112.5, 125., 115.]);
-        let audited = sol_fit(&proxy, observed, 350, 9., SolBasis::Review54);
-        assert_eq!(audited["method"], "fixed-price-scalar");
-        assert_eq!(audited["reviewProxy"], "gpt-5.4");
-        assert_eq!(audited["proxyIntervals"], 1);
-        assert_eq!(audited["intervals"], 3);
-        assert_eq!(audited["reliability"], "learning");
-        assert_eq!(audited["weights"][0], audited["weights"][1]);
-        assert_eq!(audited["weights"][1], audited["weights"][2]);
-        let mix = proxy.iter().fold([0.; 3], |mut sum, r| {
-            for j in 0..3 {
-                sum[j] += r.x[j];
-            }
-            sum
-        });
-        let expected_usd = audited["capacity"].as_f64().unwrap()
-            * crate::pricing::quota_short_usd(
-                crate::pricing::QUOTA_REFERENCE_MODEL,
-                "standard",
-                mix,
-            )
-            .unwrap()
-            / mix.iter().sum::<f64>();
-        assert!((audited["apiUsdCapacity"].as_f64().unwrap() - expected_usd).abs() < 1e-10);
-        assert!((audited["apiUsdUsed"].as_f64().unwrap() - expected_usd * 0.09).abs() < 1e-10);
-        assert_eq!(observed, 3);
-        assert_eq!(normalized.len(), 2);
-        assert_eq!(normalized[0].x, [100.; 3]);
-        assert_eq!(normalized[1].x, [500., 1000., 500.]);
-        let old = sol_fit(&normalized, 2, 250, 6., SolBasis::Strict);
-        let old_without_future = sol_fit(&normalized[..1], 2, 250, 6., SolBasis::Strict);
-        assert_eq!(old["apiUsdCapacity"], old_without_future["apiUsdCapacity"]);
-        let new = sol_fit(&normalized, 3, 350, 9., SolBasis::Strict);
-        assert_eq!(old["intervals"], 1);
-        assert_eq!(old["observedIntervals"], 2);
-        assert_eq!(old["reliability"], "learning");
-        assert_eq!(new["intervals"], 2);
-        assert_ne!(old["capacity"], new["capacity"]);
-        assert_eq!(
-            crate::pricing::sol_short_equivalent("gpt-6-luna", "standard", [100.; 3]),
-            Some([5., 10., 5.])
-        );
-    }
-
-    #[test]
-    fn weekly_fit_accepts_gpt62_and_prices_mixed_ultrafast_periods() {
-        let cutoff = 1_803_888_000;
-        let scope = "account";
-        let reset = cutoff + 86400;
-        let make_point = |at, percent| Point {
-            at,
-            minutes: 10080,
-            reset,
-            percent,
-            plan: Some("pro".into()),
-            limit: "codex".into(),
-            scope: scope.into(),
-            epoch: 1,
-        };
-        let points = vec![make_point(cutoff - 45, 10.), make_point(cutoff + 40, 15.)];
-        let make_sample = |at: i64, group: &str| Sample {
-            id: at.to_string(),
-            at,
-            group: group.into(),
-            x: [1_000_000.; 3],
-        };
-        let samples = vec![
-            make_sample(cutoff - 3, "gpt-6.2-sol|standard|high"),
-            make_sample(cutoff - 2, "gpt-6.2-astra|ultrafast|high"),
-            make_sample(cutoff + 1, "gpt-6.2-astra|ultrafast|high"),
-        ];
-        let quota = json!({"at":cutoff+40,"value":{"account_key":scope,"plan_type":"pro","limit_id":"codex","secondary":{"used_percent":15.,"window_minutes":10080,"resets_at":reset}}});
-        let estimate = account_display_estimate(&samples, &points, &quota, "secondary");
-        let weekly = &estimate["solEquivalent"];
-        assert_eq!(weekly["intervals"], 1);
-        assert!((weekly["capacity"].as_f64().unwrap() - 2_220_000_000.).abs() < 1e-5);
-        let observed_usd = 12.10 * (1. + 4. * 3. + 4. * 6.);
-        assert!((weekly["apiUsdCapacity"].as_f64().unwrap() - observed_usd * 20.).abs() < 1e-8);
-        assert!((weekly["apiUsdUsed"].as_f64().unwrap() - observed_usd * 3.).abs() < 1e-8);
     }
 
     #[test]
@@ -2171,6 +1949,17 @@ mod tests {
         store
             .save_calibration(
                 &Observations {
+                    calls: samples
+                        .iter()
+                        .map(|s| weekly::Call {
+                            at: s.at,
+                            tokens: s.tokens(),
+                            event_usd: Some(1.),
+                            fixed_usd: Some(1.),
+                            complete: true,
+                            ..Default::default()
+                        })
+                        .collect(),
                     samples,
                     points: data.points,
                     unreadable: 0,
@@ -2189,9 +1978,11 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&saved).unwrap()["intervals"],
-            2
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved["intervals"], 2);
+        assert!(
+            saved["apiUsdCapacity"].is_null(),
+            "a polling gap is not an observed weekly dollar capacity"
         );
         assert_eq!(
             reopened
@@ -2212,6 +2003,7 @@ mod tests {
         ));
         let (samples, points, window, at) = fixture(10080, 4.);
         let data = Observations {
+            calls: Vec::new(),
             samples,
             points,
             unreadable: 0,
@@ -2854,7 +2646,14 @@ mod tests {
         let at = data::timestamp(&json!("2026-10-27T12:00:00Z"));
         std::fs::write(&file,json!({"type":"token_usage_record","timestamp":"2026-10-27T12:00:00Z","payload":{"thread_id":"root","response_id":"one","turn_id":"task","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0},"thread_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0},"turn_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":0}}}).to_string()).unwrap();
         let mut store = Store::open(&dir.join("quota-learning.sqlite3")).unwrap();
-        for id in ["legacy:root:t:100", "legacy:root:t:200"] {
+        let response = std::fs::read_to_string(&file).unwrap();
+        let used = json!({"input_tokens":100,"cached_input_tokens":0,"output_tokens":0});
+        let legacy = json!({"type":"event_msg","timestamp":"2026-10-27T12:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":used,"last_token_usage":used}}});
+        std::fs::write(&file, format!("{legacy}\n{response}\n")).unwrap();
+        for id in [
+            format!("legacy:root:{at}:100"),
+            format!("legacy:root:{at}:200"),
+        ] {
             store
                 .connection
                 .execute(
@@ -2879,7 +2678,7 @@ mod tests {
         assert_eq!(
             store
                 .connection
-                .query_row("SELECT COUNT(*) FROM usage_superseded", [], |r| r
+                .query_row("SELECT COUNT(*) FROM usage_superseded_v2", [], |r| r
                     .get::<_, i64>(0))
                 .unwrap(),
             1

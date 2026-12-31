@@ -2,6 +2,12 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.3 — 2026-12-31
+
+- Use per-response time, model evidence, context length and cache-write information for API-equivalent prices.
+- Track eligible quota usage, exclude confirmed free safety reviews from the weekly price numerator, and support local account, thread and billing-period diagnostics.
+- See the [bilingual release notes](docs/CHANGES-1.2.3.md) and [measurement methodology](docs/MEASUREMENTS.md).
+
 ## 1.2.2 — 2026-12-27
 
 - Cache daily quota projections and load charts independently of the live dashboard.
