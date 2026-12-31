@@ -320,6 +320,8 @@ pub struct Response {
     pub model: String,
     pub tier: String,
     pub long: bool,
+    #[serde(default)]
+    pub model_source: Option<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,6 +339,8 @@ pub struct Turn {
     pub usage_partial: bool,
     #[serde(default)]
     missing_response: bool,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    missing_record_ids: HashSet<String>,
     pub context: Option<Value>,
     pub compacted: bool,
     pub model: String,
@@ -349,12 +353,22 @@ pub struct Turn {
 }
 impl Turn {
     pub fn quote(&self) -> pricing::Quote {
-        let mut q = pricing::Quote::combine(
-            self.responses
-                .iter()
-                .map(|r| pricing::quote_at(&r.model, &r.tier, &r.usage, r.long, r.at)),
-        );
-        q.partial |= self.missing_response;
+        let mut q = pricing::Quote::combine(self.responses.iter().map(|r| {
+            let mut usage = r.usage.clone();
+            if r.model_source.is_none() {
+                usage.write_unknown = usage.write.saturating_sub(usage.write_long);
+            }
+            let mut q = pricing::response_quote(
+                &r.model,
+                &r.tier,
+                &usage,
+                r.at,
+                pricing::TariffBasis::AtEvent,
+            );
+            q.approximate |= r.model_source.as_deref() != Some("response") && q.usd.is_some();
+            q
+        }));
+        q.partial |= self.missing_response || !self.missing_record_ids.is_empty();
         if let Some(u) = &self.usage {
             q.partial |= q.total_tokens != u.total;
             q.total_tokens = u.total;
@@ -397,7 +411,7 @@ pub struct Book {
     tier: String,
     effort: Option<String>,
     #[serde(default)]
-    long_write: bool,
+    cache_ttl: Option<String>,
     #[serde(default)]
     order: Vec<String>,
     #[serde(default)]
@@ -477,10 +491,10 @@ impl Book {
                 .as_str()
                 .or_else(|| p["reasoning_effort"].as_str())
                 .map(str::to_owned);
-            self.long_write = p
+            self.cache_ttl = p
                 .pointer("/prompt_cache_options/ttl")
                 .and_then(Value::as_str)
-                == Some("12h");
+                .map(str::to_owned);
         }
         if ty == "event_msg" && p["type"] == "thread_settings_applied" {
             if let Some(model) = p.pointer("/thread_settings/model").and_then(Value::as_str) {
@@ -562,7 +576,7 @@ impl Book {
                         p["thread_token_usage"], p["usage"]
                     )
                 });
-            if !self.seen.insert(key.clone()) {
+            if self.seen.contains(&key) {
                 return;
             }
             t.record_mode = true;
@@ -571,26 +585,48 @@ impl Book {
                 t.usage_partial = false;
             }
             if Usage::from(&p["usage"]).is_none() {
-                t.missing_response = true;
+                t.missing_record_ids.insert(key.clone());
                 t.usage_partial |= Usage::from(&p["turn_token_usage"]).is_none();
             }
             if let Some(mut u) = Usage::from(&p["usage"]) {
-                if self.long_write {
-                    u.write_long = u.write;
-                }
-                let model = p["model"].as_str().unwrap_or(&self.model).to_owned();
-                let tier = p["service_tier"].as_str().unwrap_or(&self.tier).to_owned();
-                let legacy_match = t
-                    .responses
-                    .iter()
-                    .rposition(|r| r.id.starts_with("legacy:") && r.at == at && r.usage == u);
+                t.missing_record_ids.remove(&key);
+                self.seen.insert(key.clone());
+                u.apply_ttl(
+                    p.pointer("/prompt_cache_options/ttl")
+                        .and_then(Value::as_str)
+                        .or(self.cache_ttl.as_deref()),
+                );
+                let (model, model_source) = crate::data::response_model(p, &self.model);
+                let model = model.to_owned();
+                let tier = crate::data::reported_response(p)
+                    .and_then(|r| r.get("service_tier"))
+                    .or_else(|| p.get("service_tier"))
+                    .map(|v| v.as_str().unwrap_or(""))
+                    .unwrap_or(&self.tier)
+                    .to_owned();
+                let counter = self
+                    .legacy_previous
+                    .as_ref()
+                    .zip(Usage::from(&p["thread_token_usage"]));
+                let signature_only = counter.is_none();
+                let overlaps_counter =
+                    counter.is_none_or(|(previous, current)| current.total <= previous.total);
+                let legacy_match = if overlaps_counter {
+                    t.responses
+                        .iter()
+                        .rposition(|r| r.id.starts_with("legacy:") && r.at == at && r.usage == u)
+                } else {
+                    None
+                };
                 if let Some(pos) = legacy_match {
                     t.responses.remove(pos);
+                    t.usage_partial |= signature_only;
                 }
                 t.responses.push(Response {
                     id: key,
                     at,
                     model: model.clone(),
+                    model_source: Some(model_source.into()),
                     tier,
                     long: u.input > 272_000,
                     usage: u.clone(),
@@ -602,24 +638,38 @@ impl Book {
                     t.usage.get_or_insert_with(Usage::default).add(&u);
                 }
                 t.model = model;
-                t.effort = self.effort.clone();
+                t.effort = p["reasoning_effort"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| self.effort.clone());
             }
         }
         if kind == "token_count" {
             if let Some(cur) = Usage::from(&p["info"]["total_token_usage"]) {
                 if !t.record_mode {
                     if let Some(previous) = &self.legacy_previous {
-                        if cur.total >= previous.total {
+                        if cur.follows(previous) {
                             let mut u = cur.delta(previous);
-                            if self.long_write {
-                                u.write_long = u.write;
-                            }
+                            u.apply_ttl(self.cache_ttl.as_deref());
                             if u.total > 0 {
                                 t.usage.get_or_insert_with(Usage::default).add(&u);
+                                let verified = Usage::from(&p["info"]["last_token_usage"])
+                                    .is_some_and(|last| {
+                                        last.input == u.input
+                                            && last.output == u.output
+                                            && last.cache == u.cache
+                                    });
                                 t.responses.push(Response {
                                     id: format!("legacy:{at}:{}", cur.total),
                                     at,
-                                    model: self.model.clone(),
+                                    model: if verified {
+                                        self.model.clone()
+                                    } else {
+                                        String::new()
+                                    },
+                                    model_source: Some(
+                                        if verified { "turn" } else { "unknown" }.into(),
+                                    ),
                                     tier: self.tier.clone(),
                                     long: p["info"]["last_token_usage"]["input_tokens"]
                                         .as_u64()
@@ -631,14 +681,13 @@ impl Book {
                             t.usage_partial = true;
                             t.missing_response = true;
                             if let Some(mut u) = Usage::from(&p["info"]["last_token_usage"]) {
-                                if self.long_write {
-                                    u.write_long = u.write;
-                                }
+                                u.apply_ttl(self.cache_ttl.as_deref());
                                 t.usage.get_or_insert_with(Usage::default).add(&u);
                                 t.responses.push(Response {
                                     id: format!("legacy:{at}:{}", cur.total),
                                     at,
                                     model: self.model.clone(),
+                                    model_source: Some("turn".into()),
                                     tier: self.tier.clone(),
                                     long: u.input > 272_000,
                                     usage: u,
@@ -647,15 +696,14 @@ impl Book {
                         }
                     } else if t.started_at.is_some() {
                         if let Some(mut u) = Usage::from(&p["info"]["last_token_usage"]) {
-                            if self.long_write {
-                                u.write_long = u.write;
-                            }
+                            u.apply_ttl(self.cache_ttl.as_deref());
                             t.usage = Some(u.clone());
                             t.usage_partial = cur.total > u.total;
                             t.responses.push(Response {
                                 id: format!("legacy:{at}:{}", cur.total),
                                 at,
                                 model: self.model.clone(),
+                                model_source: Some("turn".into()),
                                 tier: self.tier.clone(),
                                 long: u.input > 272_000,
                                 usage: u,

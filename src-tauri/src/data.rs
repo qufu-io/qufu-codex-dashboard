@@ -2,9 +2,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -16,6 +16,8 @@ pub struct Usage {
     pub write: u64,
     #[serde(default)]
     pub write_long: u64,
+    #[serde(default)]
+    pub write_unknown: u64,
     pub output: u64,
     pub reasoning: u64,
     pub total: u64,
@@ -28,15 +30,26 @@ impl Usage {
     pub fn from(v: &Value) -> Option<Self> {
         let input = v.get("input_tokens")?.as_u64()?;
         let output = v.get("output_tokens")?.as_u64()?;
+        let write_long = v["cache_write_12h_input_tokens"].as_u64().unwrap_or(0);
+        let write_short = v["cache_write_30m_input_tokens"].as_u64().unwrap_or(0);
+        let known = write_long.checked_add(write_short)?;
+        let write = v["cache_write_input_tokens"].as_u64().unwrap_or(known);
+        let write_unknown = write.checked_sub(known)?;
+        let cache = v["cached_input_tokens"].as_u64().unwrap_or(0);
+        let reasoning = v["reasoning_output_tokens"].as_u64().unwrap_or(0);
+        if cache > input || reasoning > output {
+            return None;
+        }
         Some(Self {
             input,
             output,
             cache_missing: !v["cached_input_tokens"].is_u64(),
             reasoning_missing: !v["reasoning_output_tokens"].is_u64(),
-            cache: v["cached_input_tokens"].as_u64().unwrap_or(0),
-            write: v["cache_write_input_tokens"].as_u64().unwrap_or(0),
-            write_long: v["cache_write_12h_input_tokens"].as_u64().unwrap_or(0),
-            reasoning: v["reasoning_output_tokens"].as_u64().unwrap_or(0),
+            cache,
+            write,
+            write_long,
+            write_unknown,
+            reasoning,
             total: v["total_tokens"]
                 .as_u64()
                 .unwrap_or(input.checked_add(output)?),
@@ -44,6 +57,14 @@ impl Usage {
     }
     pub fn raw_total(&self) -> u64 {
         self.input.saturating_add(self.output)
+    }
+    pub(crate) fn apply_ttl(&mut self, ttl: Option<&str>) {
+        match ttl {
+            Some("12h") => self.write_long += self.write_unknown,
+            Some("30m") => {}
+            _ => return,
+        }
+        self.write_unknown = 0;
     }
     pub fn used(&self) -> u64 {
         self.input
@@ -58,10 +79,21 @@ impl Usage {
             cache: self.cache.saturating_sub(prev.cache),
             write: self.write.saturating_sub(prev.write),
             write_long: self.write_long.saturating_sub(prev.write_long),
+            write_unknown: self.write_unknown.saturating_sub(prev.write_unknown),
             output: self.output.saturating_sub(prev.output),
             reasoning: self.reasoning.saturating_sub(prev.reasoning),
             total: self.total.saturating_sub(prev.total),
         }
+    }
+    pub(crate) fn follows(&self, prev: &Self) -> bool {
+        self.total >= prev.total
+            && self.input >= prev.input
+            && self.output >= prev.output
+            && (self.cache_missing || prev.cache_missing || self.cache >= prev.cache)
+            && (self.reasoning_missing
+                || prev.reasoning_missing
+                || self.reasoning >= prev.reasoning)
+            && self.write >= prev.write
     }
     pub fn add(&mut self, v: &Self) {
         self.cache_missing |= v.cache_missing;
@@ -70,6 +102,7 @@ impl Usage {
         self.cache += v.cache;
         self.write += v.write;
         self.write_long += v.write_long;
+        self.write_unknown += v.write_unknown;
         self.output += v.output;
         self.reasoning += v.reasoning;
         self.total += v.total;
@@ -95,6 +128,10 @@ pub struct ModelUsage {
     pub long: Usage,
     #[serde(skip)]
     pub unpriced: bool,
+    #[serde(skip)]
+    pub price_at: i64,
+    #[serde(skip)]
+    pub model_proxy: bool,
 }
 impl ModelUsage {
     fn quote(&self) -> crate::pricing::Quote {
@@ -104,14 +141,28 @@ impl ModelUsage {
                 ..Default::default()
             };
         }
-        crate::pricing::Quote::combine([
-            crate::pricing::quote(&self.pricing_model, &self.pricing_tier, &self.short, false),
+        let mut q = crate::pricing::Quote::combine([
+            crate::pricing::response_bucket_quote(
+                &self.pricing_model,
+                &self.pricing_tier,
+                &self.short,
+                false,
+                self.price_at,
+            ),
             if self.long.total > 0 {
-                crate::pricing::quote(&self.pricing_model, &self.pricing_tier, &self.long, true)
+                crate::pricing::response_bucket_quote(
+                    &self.pricing_model,
+                    &self.pricing_tier,
+                    &self.long,
+                    true,
+                    self.price_at,
+                )
             } else {
                 crate::pricing::Quote::default()
             },
-        ])
+        ]);
+        q.approximate |= self.model_proxy && q.usd.is_some();
+        q
     }
     fn repriced(&self) -> Self {
         let mut result = self.clone();
@@ -126,6 +177,8 @@ impl ModelUsage {
 #[derive(Clone)]
 pub struct UsageSample {
     pub id: String,
+    pub session_id: Option<String>,
+    pub supersedes_legacy: Option<String>,
     pub at: i64,
     pub usage: Usage,
     pub model: String,
@@ -133,9 +186,18 @@ pub struct UsageSample {
     pub turn_id: Option<String>,
     pub root_turn_id: Option<String>,
     pub effort: Option<String>,
+    pub requested_model: Option<String>,
+    pub served_model: Option<String>,
+    pub model_source: String,
+    pub rerouted_model: Option<String>,
+    pub role: String,
+    pub tier_source: String,
+    pub cache_ttl: Option<String>,
+    pub agent_depth: Option<u64>,
 }
 #[derive(Clone, Default)]
 pub struct Rollout {
+    read_path: Option<PathBuf>,
     pub offset: u64,
     pub observed_bytes: u64,
     pub modified: Option<SystemTime>,
@@ -144,7 +206,14 @@ pub struct Rollout {
     last_model: String,
     last_tier: String,
     last_at: i64,
-    cache_long: bool,
+    cache_ttl: Option<String>,
+    tier_known: bool,
+    role: String,
+    agent_depth: Option<u64>,
+    review_turn: Option<String>,
+    reroute: Option<(String, String)>,
+    last_model_proxy: bool,
+    last_legacy_charge: Option<(String, Usage, bool)>,
     context_capacity: Option<u64>,
     context_used: Option<u64>,
     previous: Usage,
@@ -157,6 +226,8 @@ pub struct Rollout {
     pub quota_history: Vec<(i64, Value)>,
     pub status: String,
     pub parent: Option<String>,
+    pub project_cwd: Option<String>,
+    pub cwd_history: HashSet<String>,
     pub id: String,
     pub warnings: HashSet<String>,
     pub seen: HashSet<String>,
@@ -185,6 +256,43 @@ fn parent_id(value: &Value) -> Option<String> {
 fn is_main_source(source: &str) -> bool {
     matches!(source, "vscode" | "cli" | "appServer" | "app-server")
 }
+fn role_from_source(source: &Value) -> &'static str {
+    if source.pointer("/subagent/other").and_then(Value::as_str) == Some("guardian") {
+        "safety_review"
+    } else if source["subagent"] == "review" {
+        "user_review"
+    } else if source.get("subagent").is_some() {
+        "child"
+    } else if source
+        .as_str()
+        .is_some_and(|s| is_main_source(s) || s == "exec")
+    {
+        "main"
+    } else {
+        "unknown"
+    }
+}
+
+pub(crate) fn reported_response(p: &Value) -> Option<&Value> {
+    let nested = &p["response"];
+    (nested.is_object() && (nested.get("id").is_none() || nested["id"] == p["response_id"]))
+        .then_some(nested)
+}
+pub(crate) fn response_model<'a>(p: &'a Value, selected: &'a str) -> (&'a str, &'static str) {
+    if let Some(model) = reported_response(p)
+        .and_then(|r| r["model"].as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return (model, "response");
+    }
+    if let Some(model) = p["model"].as_str().filter(|s| !s.is_empty()) {
+        (model, "record")
+    } else if !selected.is_empty() {
+        (selected, "turn")
+    } else {
+        ("", "unknown")
+    }
+}
 pub fn timestamp(v: &Value) -> i64 {
     v.as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -210,7 +318,23 @@ impl Rollout {
         let t = timestamp(&e["timestamp"]);
         let ty = e["type"].as_str().unwrap_or("");
         if ty == "session_meta" {
-            self.id = p["id"].as_str().unwrap_or(expected).into();
+            let id = p["id"].as_str().unwrap_or(expected);
+            self.id = id.into();
+            if id != expected {
+                return;
+            }
+            let role = role_from_source(&p["source"]);
+            self.agent_depth = p
+                .pointer("/source/subagent/thread_spawn/depth")
+                .and_then(Value::as_u64);
+            self.project_cwd = p["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            self.cwd_history.extend(self.project_cwd.iter().cloned());
+            if role != "unknown" || self.role.is_empty() {
+                self.role = role.into();
+            }
             self.created = timestamp(&p["timestamp"]);
             self.parent = p["parent_thread_id"]
                 .as_str()
@@ -229,6 +353,10 @@ impl Rollout {
             return;
         }
         if ty == "turn_context" {
+            if let Some(path) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
+                self.cwd_history.insert(path.into());
+            }
+            self.reroute = None;
             if p["model"]
                 .as_str()
                 .is_some_and(|m| !self.model.is_empty() && m != self.model)
@@ -236,17 +364,37 @@ impl Rollout {
                 self.context_used = None;
             }
             self.model = p["model"].as_str().unwrap_or("").into();
-            if let Some(tier) = p["service_tier"].as_str() {
-                self.tier = tier.into();
+            if let Some(tier) = p.get("service_tier") {
+                self.tier = tier.as_str().unwrap_or("").into();
+                self.tier_known = true;
             }
-            self.cache_long = p
+            self.cache_ttl = p
                 .pointer("/prompt_cache_options/ttl")
                 .and_then(Value::as_str)
-                == Some("12h");
+                .map(str::to_owned);
             return;
         }
         if ty == "event_msg" {
+            if p["type"] == "entered_review_mode" {
+                self.review_turn = p["turn_id"]
+                    .as_str()
+                    .or(self.turns.active.as_deref())
+                    .map(str::to_owned);
+            }
+            if p["type"] == "model_reroute" {
+                self.reroute = p["to_model"]
+                    .as_str()
+                    .zip(p["turn_id"].as_str().or(self.turns.active.as_deref()))
+                    .map(|(model, id)| (id.to_owned(), model.to_owned()));
+            }
             if p["type"] == "thread_settings_applied" {
+                if let Some(path) = p
+                    .pointer("/thread_settings/cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.cwd_history.insert(path.into());
+                }
                 if let Some(model) = p.pointer("/thread_settings/model").and_then(Value::as_str) {
                     if self.model != model {
                         self.context_used = None;
@@ -255,6 +403,7 @@ impl Rollout {
                 }
                 if let Some(tier) = p.pointer("/thread_settings/service_tier") {
                     self.tier = tier.as_str().unwrap_or("").into();
+                    self.tier_known = true;
                 }
             }
             match p["type"].as_str().unwrap_or("") {
@@ -299,6 +448,7 @@ impl Rollout {
                     self.last_usage = Usage::from(&p["info"]["last_token_usage"]);
                     self.last_model = self.model.clone();
                     self.last_tier = self.tier.clone();
+                    self.last_model_proxy = true;
                 }
             }
             if p["type"] != "token_count" {
@@ -334,16 +484,24 @@ impl Rollout {
                         p["thread_token_usage"], p["usage"]
                     )
                 });
-            if !self.seen.insert(response_key) {
+            let raw = Usage::from(&p["usage"]);
+            if self.seen.contains(&response_key) {
                 return;
             }
-            let raw = Usage::from(&p["usage"]);
+            if raw.is_some() {
+                self.seen.insert(response_key);
+            }
             let matched = raw
                 .as_ref()
                 .zip(self.cli_last.as_ref())
                 .is_some_and(|(a, b)| a.input == b.input && a.output == b.output);
             self.cli_pending = !(self.cli_fresh
                 && (0..=5).contains(&(t - self.cli_at))
+                && p["thread_token_usage"]["total_tokens"]
+                    .as_u64()
+                    .or_else(|| Usage::from(&p["thread_token_usage"]).map(|u| u.total))
+                    .zip(self.cli_usage.as_ref())
+                    .is_none_or(|(reported, cli)| reported <= cli.total)
                 && (matched || raw.is_none()));
             self.cli_fresh = false;
             if !self.record_mode {
@@ -367,13 +525,6 @@ impl Rollout {
                             },
                         );
                     }
-                    if let Some(pos) = self
-                        .window_samples
-                        .iter()
-                        .rposition(|s| s.at == t && s.usage == response)
-                    {
-                        self.window_samples.remove(pos);
-                    }
                 }
             }
             (
@@ -391,22 +542,27 @@ impl Rollout {
         } else {
             return;
         };
-        let event_model = p["model"]
-            .as_str()
-            .or_else(|| p.pointer("/response/model").and_then(Value::as_str))
-            .unwrap_or(&self.model)
+        let (model, model_source) = response_model(p, &self.model);
+        let event_model = model.to_owned();
+        let reported_tier = reported_response(p).and_then(|r| r.get("service_tier"));
+        let tier_field = reported_tier.or_else(|| p.get("service_tier"));
+        let event_tier = tier_field
+            .map(|v| v.as_str().unwrap_or(""))
+            .unwrap_or(&self.tier)
             .to_owned();
-        let event_tier = p["service_tier"].as_str().unwrap_or(&self.tier).to_owned();
+        let cache_ttl = p
+            .pointer("/prompt_cache_options/ttl")
+            .and_then(Value::as_str)
+            .or(self.cache_ttl.as_deref());
         if is_record && (t >= self.last_at || t == 0) {
             self.last_at = t;
             self.last_usage = raw.clone().map(|mut u| {
-                if self.cache_long {
-                    u.write_long = u.write;
-                }
+                u.apply_ttl(cache_ttl);
                 u
             });
             self.last_model = event_model.clone();
             self.last_tier = event_tier.clone();
+            self.last_model_proxy = model_source != "response";
         }
         let cur = if is_record {
             current.unwrap_or_default()
@@ -420,7 +576,6 @@ impl Rollout {
             };
             c
         };
-        let long_context = raw.as_ref().is_some_and(|u| u.input > 272_000);
         let had_previous = self.usage.is_some();
         let raw_known = raw.clone();
         let overlap = transition
@@ -429,16 +584,31 @@ impl Rollout {
                 || (raw.as_ref() == prior_last.as_ref()
                     && t == prior_at
                     && self.previous.total >= cur.total));
+        let supersedes_legacy = (overlap
+            && prior_at > 0
+            && raw.as_ref().zip(prior_last.as_ref()).is_some_and(|(a, b)| {
+                a.input == b.input && a.output == b.output && a.cache == b.cache
+            }))
+        .then(|| format!("legacy:{expected}:{prior_at}:{}", self.previous.total));
+        if let Some(id) = &supersedes_legacy {
+            if let Some(pos) = self.window_samples.iter().rposition(|s| &s.id == id) {
+                self.window_samples.remove(pos);
+            }
+        }
         let mut d = if is_record {
             let Some(u) = raw else {
                 self.warnings.insert("Yanıt token verisi eksik".into());
                 return;
             };
             u
-        } else if cur.total < self.previous.total {
+        } else if !cur.follows(&self.previous) {
             self.warnings
                 .insert("Token sayacı sıfırlandı; son yanıt üzerinden devam edildi".into());
-            raw.clone().unwrap_or_default()
+            let Some(last) = raw.clone() else {
+                self.previous = cur;
+                return;
+            };
+            last
         } else {
             cur.delta(&self.previous)
         };
@@ -460,9 +630,7 @@ impl Rollout {
                 }
             }
         }
-        if self.cache_long {
-            d.write_long = d.write;
-        }
+        d.apply_ttl(cache_ttl);
         self.previous = cur;
         if !overlap {
             self.usage.get_or_insert_with(Usage::default).add(&d);
@@ -476,8 +644,13 @@ impl Rollout {
         if !is_record {
             self.last_at = t;
         }
+        let verified_legacy_response = raw_known.as_ref().is_some_and(|last| {
+            last.input == d.input && last.output == d.output && last.cache == d.cache
+        });
         if (is_record || had_previous || raw_known.is_some()) && t > 0 {
             self.window_samples.push(UsageSample {
+                session_id: p["session_id"].as_str().map(str::to_owned),
+                supersedes_legacy: supersedes_legacy.clone(),
                 id: if is_record {
                     format!(
                         "response:{}",
@@ -495,17 +668,99 @@ impl Rollout {
                 },
                 at: t,
                 usage: d.clone(),
-                model: event_model.clone(),
+                model: if is_record || verified_legacy_response {
+                    event_model.clone()
+                } else {
+                    String::new()
+                },
                 tier: event_tier.clone(),
                 turn_id: p["turn_id"]
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| self.turns.active.clone()),
                 root_turn_id: p["root_turn_id"].as_str().map(str::to_owned),
-                effort: self.turns.latest().and_then(|t| t.effort.clone()),
+                effort: p["reasoning_effort"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        p["turn_id"]
+                            .as_str()
+                            .and_then(|id| self.turns.turns.get(id))
+                            .or_else(|| self.turns.latest())
+                            .and_then(|turn| turn.effort.clone())
+                    }),
+                requested_model: p["model"]
+                    .as_str()
+                    .or_else(|| (!self.model.is_empty()).then_some(self.model.as_str()))
+                    .map(str::to_owned),
+                served_model: (model_source == "response").then(|| event_model.clone()),
+                model_source: if is_record || verified_legacy_response {
+                    model_source
+                } else {
+                    "unknown"
+                }
+                .into(),
+                rerouted_model: self
+                    .reroute
+                    .as_ref()
+                    .filter(|(id, _)| {
+                        Some(id.as_str()) == p["turn_id"].as_str().or(self.turns.active.as_deref())
+                    })
+                    .map(|(_, model)| model.clone()),
+                role: if self.review_turn.as_deref().is_some_and(|turn| {
+                    Some(turn) == p["turn_id"].as_str().or(self.turns.active.as_deref())
+                }) && self.role != "safety_review"
+                {
+                    "user_review".into()
+                } else if self.role.is_empty() {
+                    "unknown".into()
+                } else {
+                    self.role.clone()
+                },
+                agent_depth: self.agent_depth,
+                tier_source: if reported_tier.is_some() {
+                    "response"
+                } else if tier_field.is_some() {
+                    "record"
+                } else if self.tier_known {
+                    "turn"
+                } else {
+                    "default"
+                }
+                .into(),
+                cache_ttl: cache_ttl.map(str::to_owned),
             });
         }
         if overlap {
+            let Some((key, previous_charge, long)) = self.last_legacy_charge.take() else {
+                return;
+            };
+            if supersedes_legacy.is_none()
+                || previous_charge.input != d.input
+                || previous_charge.output != d.output
+            {
+                return;
+            }
+            if let Some(old) = self.models.get_mut(&key) {
+                old.usage = old.usage.delta(&previous_charge);
+                let band = if long { &mut old.long } else { &mut old.short };
+                *band = band.delta(&previous_charge);
+                if old.usage.total == 0 {
+                    self.models.remove(&key);
+                }
+            }
+        }
+        if !is_record && !verified_legacy_response {
+            self.last_legacy_charge = None;
+            self.models
+                .entry("Geçmiş / model verisi yok".into())
+                .or_insert_with(|| ModelUsage {
+                    model: "Geçmiş / model verisi yok".into(),
+                    unpriced: true,
+                    ..Default::default()
+                })
+                .usage
+                .add(&d);
             return;
         }
         let key = format!(
@@ -518,25 +773,25 @@ impl Rollout {
             }
         );
 
-        let pricing_tier = crate::pricing::pricing_tier_at(&event_model, &event_tier, t);
-        let bucket = if matches!(
-            pricing_tier.as_str(),
-            "ultrafast-promotion" | "ultrafast-list" | "ultrafast-undated"
-        ) {
-            format!("{key}|{pricing_tier}")
-        } else {
-            key.clone()
-        };
+        let bucket = format!(
+            "{key}|{}|{}",
+            crate::pricing::event_tariff_version(t),
+            d.cache_missing
+        );
+        let long = crate::pricing::long_context(&event_model, &event_tier, d.input);
+        self.last_legacy_charge = (!is_record).then(|| (bucket.clone(), d.clone(), long));
         let entry = self.models.entry(bucket).or_insert_with(|| ModelUsage {
             model: key,
             usage: Usage::default(),
             usd: Some(0.),
             pricing_model: event_model.clone(),
-            pricing_tier,
+            pricing_tier: event_tier.clone(),
+            price_at: t,
             ..Default::default()
         });
         entry.usage.add(&d);
-        if long_context || d.input > 272_000 {
+        entry.model_proxy |= model_source != "response";
+        if long {
             entry.long.add(&d);
         } else {
             entry.short.add(&d);
@@ -544,11 +799,21 @@ impl Rollout {
     }
     pub fn read(&mut self, path: &Path, id: &str) -> Result<(), String> {
         let meta = fs::metadata(path).map_err(|_| "Session dosyası okunamıyor".to_string())?;
+        if self
+            .read_path
+            .as_deref()
+            .is_some_and(|previous| previous != path)
+            || meta.len() < self.offset
+        {
+            let role = std::mem::take(&mut self.role);
+            *self = Self {
+                role,
+                ..Default::default()
+            };
+        }
+        self.read_path = Some(path.to_path_buf());
         if self.modified == meta.modified().ok() && self.offset == meta.len() {
             return Ok(());
-        }
-        if meta.len() < self.offset {
-            *self = Self::default();
         }
         let mut f = File::open(path).map_err(|e| e.to_string())?;
         f.seek(SeekFrom::Start(self.offset))
@@ -580,6 +845,8 @@ impl Rollout {
                 b"\"compacted\"",
                 b"\"task_started\"",
                 b"\"thread_settings_applied\"",
+                b"\"model_reroute\"",
+                b"\"entered_review_mode\"",
                 b"\"task_complete\"",
                 b"\"turn_aborted\"",
                 b"\"turn_started\"",
@@ -605,7 +872,7 @@ impl Rollout {
         Ok(())
     }
     pub(crate) fn cursor(&self) -> Value {
-        json!({"offset":self.offset,"previous":self.previous,"created":self.created,"id":self.id,"model":self.model,"tier":self.tier,"recordMode":self.record_mode,"cacheLong":self.cache_long,"turns":self.turns,"cursorVersion":2})
+        json!({"offset":self.offset,"previous":self.previous,"lastAt":self.last_at,"lastUsage":self.last_usage,"created":self.created,"id":self.id,"model":self.model,"tier":self.tier,"tierKnown":self.tier_known,"role":self.role,"depth":self.agent_depth,"reviewTurn":self.review_turn,"parent":self.parent,"projectCwd":self.project_cwd,"cwdHistory":self.cwd_history,"reroute":self.reroute,"recordMode":self.record_mode,"cacheTtl":self.cache_ttl,"turns":self.turns,"cursorVersion":3})
     }
     pub(crate) fn restore_cursor(state: &Value) -> Self {
         Self {
@@ -617,7 +884,17 @@ impl Rollout {
             model: state["model"].as_str().unwrap_or("").into(),
             tier: state["tier"].as_str().unwrap_or("").into(),
             record_mode: state["recordMode"].as_bool().unwrap_or(false),
-            cache_long: state["cacheLong"].as_bool().unwrap_or(false),
+            cache_ttl: state["cacheTtl"].as_str().map(str::to_owned),
+            tier_known: state["tierKnown"].as_bool().unwrap_or(false),
+            last_at: state["lastAt"].as_i64().unwrap_or(0),
+            last_usage: serde_json::from_value(state["lastUsage"].clone()).ok(),
+            role: state["role"].as_str().unwrap_or("unknown").into(),
+            agent_depth: state["depth"].as_u64(),
+            review_turn: state["reviewTurn"].as_str().map(str::to_owned),
+            parent: state["parent"].as_str().map(str::to_owned),
+            project_cwd: state["projectCwd"].as_str().map(str::to_owned),
+            cwd_history: serde_json::from_value(state["cwdHistory"].clone()).unwrap_or_default(),
+            reroute: serde_json::from_value(state["reroute"].clone()).ok(),
             usage: Some(Usage::default()),
             ..Default::default()
         }
@@ -642,10 +919,33 @@ impl Rollout {
             return crate::pricing::Quote::default();
         }
         let mut q = crate::pricing::Quote::combine(self.models.values().map(ModelUsage::quote));
-        q.partial |= self
-            .displayed_usage()
-            .is_some_and(|u| u.raw_total() != q.total_tokens);
+        if let Some(observed) = self.displayed_usage() {
+            q.partial |= observed.raw_total() != q.total_tokens;
+            if observed.raw_total() > 0 && q.priced_tokens == 0 {
+                q.partial = true;
+                q.usd = None;
+            }
+        }
         q
+    }
+    fn model_breakdown(&self) -> Vec<ModelUsage> {
+        let mut rows = BTreeMap::new();
+        for bucket in self.models.values().map(ModelUsage::repriced) {
+            let row: &mut ModelUsage =
+                rows.entry(bucket.model.clone())
+                    .or_insert_with(|| ModelUsage {
+                        model: bucket.model.clone(),
+                        ..Default::default()
+                    });
+            row.usage.add(&bucket.usage);
+            if let Some(cost) = bucket.usd {
+                row.usd = Some(row.usd.unwrap_or_default() + cost);
+            }
+            row.usd_approximate |= bucket.usd_approximate;
+            row.usd_partial |=
+                bucket.usd_partial || (bucket.usd.is_none() && bucket.usage.total > 0);
+        }
+        rows.into_values().collect()
     }
     pub fn usd(&self) -> Option<f64> {
         self.cost_quote().usd
@@ -654,13 +954,15 @@ impl Rollout {
         self.last_usage
             .as_ref()
             .map(|u| {
-                crate::pricing::quote_at(
+                let mut q = crate::pricing::response_quote(
                     &self.last_model,
                     &self.last_tier,
                     u,
-                    u.input > 272_000,
                     self.last_at,
-                )
+                    crate::pricing::TariffBasis::AtEvent,
+                );
+                q.approximate |= self.last_model_proxy && q.usd.is_some();
+                q
             })
             .unwrap_or_default()
     }
@@ -678,6 +980,8 @@ impl Rollout {
 #[derive(Clone, Serialize)]
 pub struct Thread {
     pub id: String,
+    #[serde(skip)]
+    pub project_id: Option<String>,
     pub title: String,
     pub workspace: String,
     pub group: String,
@@ -693,6 +997,7 @@ pub struct Reader {
     pub home: PathBuf,
     pub cache: HashMap<String, Rollout>,
     paths: HashMap<String, PathBuf>,
+    disk_threads: HashMap<PathBuf, Thread>,
     paths_scanned: Option<SystemTime>,
 }
 impl Reader {
@@ -790,6 +1095,7 @@ impl Reader {
                 });
             result.push(Thread {
                 id,
+                project_id: pid,
                 title: r.get(1).unwrap_or_else(|_| "Adsız session".into()),
                 workspace: cwd.trim_start_matches("\\\\?\\").into(),
                 group,
@@ -818,11 +1124,7 @@ impl Reader {
         }
         Ok((result, global))
     }
-    pub(crate) fn rollout_path(&mut self, t: &Thread) -> PathBuf {
-        let path = PathBuf::from(&t.path);
-        if path.is_file() {
-            return path;
-        }
+    fn refresh_rollout_paths(&mut self) {
         if self
             .paths_scanned
             .is_none_or(|at| at.elapsed().map(|d| d.as_secs() >= 30).unwrap_or(true))
@@ -843,27 +1145,123 @@ impl Reader {
                         } else if kind.is_file()
                             && entry.path().extension().is_some_and(|v| v == "jsonl")
                         {
-                            self.paths.insert(
-                                entry.file_name().to_string_lossy().into_owned(),
-                                entry.path(),
-                            );
+                            let path = entry.path();
+                            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            let id = stem
+                                .get(stem.len().saturating_sub(36)..)
+                                .filter(|id| {
+                                    id.len() == 36
+                                        && id.bytes().enumerate().all(|(i, b)| {
+                                            if matches!(i, 8 | 13 | 18 | 23) {
+                                                b == b'-'
+                                            } else {
+                                                b.is_ascii_hexdigit()
+                                            }
+                                        })
+                                })
+                                .unwrap_or_else(|| stem.strip_prefix("rollout-").unwrap_or(stem));
+                            let candidate = self
+                                .paths
+                                .entry(id.to_owned())
+                                .or_insert_with(|| path.clone());
+                            if *candidate != path {
+                                let size = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                                if (size(&path), &path) > (size(candidate), &*candidate) {
+                                    *candidate = path;
+                                }
+                            }
                         }
                     }
                 }
             }
+            let current: HashSet<_> = self.paths.values().collect();
+            self.disk_threads.retain(|p, _| current.contains(p));
             self.paths_scanned = Some(SystemTime::now());
         }
-        self.paths
-            .iter()
-            .find(|(name, _)| {
-                name.ends_with(&format!("-{}.jsonl", t.id)) || **name == format!("{}.jsonl", t.id)
-            })
-            .map(|(_, p)| p.clone())
-            .unwrap_or(path)
+    }
+    pub(crate) fn ledger_catalog(&mut self) -> Result<Vec<Thread>, String> {
+        let mut threads = match self.catalog() {
+            Ok((threads, _)) => threads,
+            Err(e) if e == "Codex state veritabanı bulunamadı" => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        self.refresh_rollout_paths();
+        let mut ids: HashSet<_> = threads.iter().map(|thread| thread.id.clone()).collect();
+        for (id, path) in &self.paths {
+            if ids.contains(id) {
+                continue;
+            }
+            if !self.disk_threads.contains_key(path) {
+                let Ok(file) = File::open(path) else { continue };
+                let mut header = Vec::new();
+                if BufReader::new(file.take(2 * 1024 * 1024))
+                    .read_until(b'\n', &mut header)
+                    .is_err()
+                {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(&header) else {
+                    continue;
+                };
+                let p = &value["payload"];
+                let Some(owner) = p["id"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if value["type"] != "session_meta" {
+                    continue;
+                }
+                let source = p["source"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| p["source"].to_string());
+                self.disk_threads.insert(
+                    path.clone(),
+                    Thread {
+                        id: owner.into(),
+                        project_id: None,
+                        title: String::new(),
+                        group: String::new(),
+                        workspace: p["cwd"].as_str().unwrap_or_default().into(),
+                        path: path.to_string_lossy().into_owned(),
+                        source,
+                        archived: path.starts_with(self.home.join("archived_sessions")),
+                        tokens: None,
+                        updated: timestamp(&p["timestamp"]),
+                        parent: p["parent_thread_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| parent_id(&p["source"])),
+                    },
+                );
+            }
+            if let Some(t) = self.disk_threads.get(path) {
+                if ids.insert(t.id.clone()) {
+                    threads.push(t.clone());
+                }
+            }
+        }
+        Ok(threads)
+    }
+    pub(crate) fn rollout_path(&mut self, t: &Thread) -> PathBuf {
+        let path = PathBuf::from(&t.path);
+        if path.is_file() {
+            return path;
+        }
+        self.refresh_rollout_paths();
+        self.paths.get(&t.id).cloned().unwrap_or(path)
     }
     pub fn read_thread(&mut self, t: &Thread) -> Result<&Rollout, String> {
         let path = self.rollout_path(t);
         let cached = self.cache.entry(t.id.clone()).or_default();
+        if cached.role.is_empty() || cached.role == "unknown" {
+            let source = serde_json::from_str(&t.source).unwrap_or_else(|_| json!(&t.source));
+            cached.role = role_from_source(&source).into();
+            if cached.role == "unknown" && t.parent.is_some() {
+                cached.role = "child".into();
+            }
+        }
         cached.read(&path, &t.id)?;
         Ok(cached)
     }
@@ -1016,7 +1414,7 @@ impl Reader {
                 }
                 let q = r.map(Rollout::cost_quote).unwrap_or_default();
                 quotes.push(q.clone());
-                children.push(json!({"id":c.id,"parentId":c.parent,"title":c.title,"usage":usage,"usd":q.usd,"usdApproximate":q.approximate,"usdPartial":q.partial,"status":r.map(|r|r.status.as_str()).unwrap_or("Kayıt okunamıyor"),"internal":c.source.contains("guardian")}));
+                children.push(json!({"id":c.id,"parentId":c.parent,"title":c.title,"usage":usage,"usd":q.usd,"usdApproximate":q.approximate,"usdPartial":q.partial,"status":r.map(|r|r.status.as_str()).unwrap_or("Kayıt okunamıyor"),"internal":r.is_some_and(|r| r.role == "safety_review")}));
             }
             let mut child_quote = crate::pricing::Quote::combine(quotes);
             child_quote.partial |= !complete;
@@ -1026,7 +1424,7 @@ impl Reader {
             if let Some(r) = self.cache.get(&t.id) {
                 let turn = r.turns.latest();
                 let turn_quote = turn.map(crate::turns::Turn::quote).unwrap_or_default();
-                detail = json!({"turnBaseline":r.turns.usage_baseline(),"turnChildUsage":task_child_usage,"turnChildUsd":if task_child_count>0 {crate::pricing::Quote::combine(task_child_quotes).usd}else {None},"turnChildCount":task_child_count,"turnChildrenPartial":task_children_unknown>0,"turn":turn.map(crate::turns::Turn::value),"activeTurn":r.turns.active,"lastCompletedTurn":r.turns.latest_completed().map(crate::turns::Turn::value),"used":r.displayed_usage().filter(|u|!u.cache_missing).map(Usage::used),"rawTotal":r.displayed_usage().map(Usage::raw_total),"cliUsage":r.cli_usage,"responseUsage":r.usage,"rolloutBytes":r.observed_bytes,"thread":t,"usage":r.displayed_usage(),"lastUsage":turn.and_then(|t|t.usage.as_ref()),"lastUsd":turn_quote.usd,"context":r.context(),"contextCapacity":r.context_capacity,"usd":r.usd(),"usdApproximate":r.cost_quote().approximate,"usdPartial":r.cost_quote().partial,"lastUsdApproximate":turn_quote.approximate,"lastUsdPartial":turn_quote.partial,"tpm":r.tpm(now),"model":r.model,"usageSource":if r.cli_usage.is_some() && !r.cli_pending {"Codex token_count.info.total_token_usage"}else if r.record_mode{"response records (CLI snapshot pending)"}else{"legacy cumulative counters"},"status":if r.status.is_empty(){"Bilinmiyor"}else{&r.status},"models":r.models.values().map(ModelUsage::repriced).collect::<Vec<_>>(),"warnings":r.warnings,"children":children,"childUsage":if known>0 || children.is_empty(){Some(child_usage)}else{None},"childUsd":child_quote.usd,"childUsdApproximate":child_quote.approximate,"childUsdPartial":child_quote.partial,"childrenComplete":complete});
+                detail = json!({"turnBaseline":r.turns.usage_baseline(),"turnChildUsage":task_child_usage,"turnChildUsd":if task_child_count>0 {crate::pricing::Quote::combine(task_child_quotes).usd}else {None},"turnChildCount":task_child_count,"turnChildrenPartial":task_children_unknown>0,"turn":turn.map(crate::turns::Turn::value),"activeTurn":r.turns.active,"lastCompletedTurn":r.turns.latest_completed().map(crate::turns::Turn::value),"used":r.displayed_usage().filter(|u|!u.cache_missing).map(Usage::used),"rawTotal":r.displayed_usage().map(Usage::raw_total),"cliUsage":r.cli_usage,"responseUsage":r.usage,"rolloutBytes":r.observed_bytes,"thread":t,"usage":r.displayed_usage(),"lastUsage":turn.and_then(|t|t.usage.as_ref()),"lastUsd":turn_quote.usd,"context":r.context(),"contextCapacity":r.context_capacity,"usd":r.usd(),"usdApproximate":r.cost_quote().approximate,"usdPartial":r.cost_quote().partial,"lastUsdApproximate":turn_quote.approximate,"lastUsdPartial":turn_quote.partial,"tpm":r.tpm(now),"model":r.model,"usageSource":if r.cli_usage.is_some() && !r.cli_pending {"Codex token_count.info.total_token_usage"}else if r.record_mode{"response records (CLI snapshot pending)"}else{"legacy cumulative counters"},"status":if r.status.is_empty(){"Bilinmiyor"}else{&r.status},"models":r.model_breakdown(),"warnings":r.warnings,"children":children,"childUsage":if known>0 || children.is_empty(){Some(child_usage)}else{None},"childUsd":child_quote.usd,"childUsdApproximate":child_quote.approximate,"childUsdPartial":child_quote.partial,"childrenComplete":complete});
             }
         }
         let mut quota = self
@@ -1067,16 +1465,21 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn event(i: u64, c: u64, o: u64) -> Value {
+    pub(super) fn event(i: u64, c: u64, o: u64) -> Value {
         json!({"type":"event_msg","timestamp":"2026-10-18T12:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":i,"cached_input_tokens":c,"output_tokens":o,"total_tokens":i+o}}}})
     }
     #[test]
     fn cache_and_reasoning_are_subsets() {
         let mut r = Rollout::default();
         r.model = "gpt-6.1-sol".into();
-        r.ingest(event(100, 80, 20), "a");
-        r.ingest(event(100, 80, 20), "a");
+        let mut e = event(100, 80, 20);
+        e["payload"]["info"]["total_token_usage"]["reasoning_output_tokens"] = json!(4);
+        e["payload"]["info"]["last_token_usage"] =
+            e["payload"]["info"]["total_token_usage"].clone();
+        r.ingest(e.clone(), "a");
+        r.ingest(e, "a");
         assert_eq!(r.usage.as_ref().unwrap().total, 120);
+        assert_eq!(r.usage.as_ref().unwrap().used(), 40);
         assert!((r.usd().unwrap() - 0.000248).abs() < 1e-10);
     }
     #[test]
@@ -1521,6 +1924,210 @@ mod regression_tests {
             "a",
         );
         assert!((r.last_usd().unwrap() - 0.002).abs() < 1e-10);
+    }
+    #[test]
+    fn sampled_and_response_models_are_independent_and_free_role_requires_structured_source() {
+        let mut r = Rollout::default();
+        r.ingest(json!({"type":"session_meta","payload":{"id":"a","source":{"subagent":{"other":"guardian"}},"cwd":"C:/old/project"}}),"a");
+        r.ingest(json!({"type":"turn_context","payload":{"turn_id":"t","model":"gpt-6.1-sol","cwd":"E:/new/project","effort":"ultra","service_tier":"standard"}}),"a");
+        let mut event = record("a", "r1", 100);
+        event["payload"]["turn_id"] = json!("t");
+        event["payload"]["model"] = json!("gpt-6.2-sol");
+        event["payload"]["response"] =
+            json!({"id":"r1","model":"gpt-6.2-astra","service_tier":"priority"});
+        r.ingest(event.clone(), "a");
+        let sample = &r.window_samples[0];
+        assert_eq!(sample.requested_model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(sample.served_model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(sample.model, "gpt-6.2-astra");
+        assert_eq!(sample.tier, "priority");
+        assert_eq!(sample.effort.as_deref(), Some("ultra"));
+        assert_eq!(sample.role, "safety_review");
+        assert_eq!(r.turns.turns["t"].responses[0].model, sample.model);
+        let restored = Rollout::restore_cursor(&r.cursor());
+        assert_eq!(restored.project_cwd, r.project_cwd);
+        assert_eq!(restored.cwd_history.len(), 2);
+        assert_eq!(restored.role, "safety_review");
+        event["payload"]["response_id"] = json!("r2");
+        r.ingest(event, "a");
+        assert!(r.window_samples[1].served_model.is_none());
+        assert_eq!(r.window_samples[1].model_source, "record");
+        assert!(r.last_quote().approximate);
+        assert_eq!(
+            role_from_source(&json!({"subagent":"review"})),
+            "user_review"
+        );
+        assert_eq!(
+            role_from_source(&json!({"subagent":{"thread_spawn":{"agent_role":"guardian"}}})),
+            "child"
+        );
+        assert_eq!(role_from_source(&json!("codex-auto-review")), "unknown");
+    }
+
+    #[test]
+    fn missing_duration_and_mixed_retention_do_not_double_count_writes() {
+        let mut u=Usage::from(&json!({"input_tokens":500,"cached_input_tokens":200,"output_tokens":50,"cache_write_input_tokens":100,"cache_write_12h_input_tokens":40,"cache_write_30m_input_tokens":10})).unwrap();
+        assert_eq!((u.write, u.write_long, u.write_unknown), (100, 40, 50));
+        u.apply_ttl(Some("12h"));
+        assert_eq!((u.write, u.write_long, u.write_unknown), (100, 90, 0));
+        assert_eq!(u.raw_total(), 550);
+    }
+    #[test]
+    fn partial_cache_record_keeps_the_priced_subtotal_of_other_calls() {
+        let mut r = Rollout::default();
+        r.ingest(
+            json!({"type":"turn_context","payload":{"turn_id":"work","model":"gpt-6.1-sol"}}),
+            "a",
+        );
+        let mut one = record("a", "r1", 100);
+        one["payload"]["usage"] =
+            json!({"input_tokens":100,"cached_input_tokens":40,"output_tokens":25});
+        one["payload"]["thread_token_usage"] = one["payload"]["usage"].clone();
+        one["payload"]["turn_id"] = json!("work");
+        r.ingest(one.clone(), "a");
+        let known = r.cost_quote();
+        let mut two = one;
+        two["payload"]["response_id"] = json!("r2");
+        two["payload"]["usage"] = json!({"input_tokens":100,"output_tokens":25});
+        two["payload"]["thread_token_usage"] = json!({"input_tokens":200,"output_tokens":50});
+        r.ingest(two, "a");
+        let total = r.cost_quote();
+        assert!(total.partial);
+        assert_eq!(total.priced_tokens, known.priced_tokens + 25);
+        assert!((r.turns.turns["work"].quote().usd.unwrap() - total.usd.unwrap()).abs() < 1e-12);
+        assert_eq!(r.model_breakdown().len(), 1);
+    }
+
+    #[test]
+    fn cumulative_evidence_distinguishes_equal_sized_responses_in_the_same_second() {
+        let mut incremental = record("a", "response2", 40);
+        incremental["payload"]["turn_id"] = json!("t");
+        incremental["payload"]["thread_token_usage"]["input_tokens"] = json!(80);
+        let current = incremental["payload"]["usage"].clone();
+        let legacy = json!({"type":"event_msg","timestamp":incremental["timestamp"],"payload":{"type":"token_count","turn_id":"t","info":{"total_token_usage":current,"last_token_usage":current}}});
+        for continued in [false, true] {
+            let mut r = Rollout::default();
+            r.ingest(
+                json!({"type":"event_msg","timestamp":incremental["timestamp"],"payload":{"type":"task_started","turn_id":"t"}}),
+                "a",
+            );
+            r.ingest(legacy.clone(), "a");
+            let first = r.window_samples[0].id.clone();
+            if continued {
+                r = Rollout::restore_cursor(&r.cursor());
+            }
+            r.ingest(incremental.clone(), "a");
+            let second = r.window_samples.last().unwrap();
+            assert!(second.supersedes_legacy.is_none());
+            assert_eq!(r.turns.turns["t"].responses.len(), 2);
+            if !continued {
+                assert_eq!(r.window_samples[0].id, first);
+                assert_eq!(r.displayed_usage().unwrap().input, 80);
+            }
+        }
+        incremental["payload"]["thread_token_usage"] = current;
+        let mut r = Rollout::default();
+        r.ingest(legacy, "a");
+        let first = r.window_samples[0].id.clone();
+        let mut resumed = Rollout::restore_cursor(&r.cursor());
+        resumed.ingest(incremental, "a");
+        assert_eq!(
+            resumed.window_samples[0].supersedes_legacy.as_ref(),
+            Some(&first)
+        );
+    }
+
+    #[test]
+    fn incomplete_response_does_not_hide_a_later_known_record() {
+        let mut r = Rollout::default();
+        let mut valid = record("a", "r", 40);
+        valid["payload"]["turn_id"] = json!("t");
+        valid["payload"]["model"] = json!("gpt-6.1-sol");
+        let mut missing = valid.clone();
+        missing["payload"]["usage"] = Value::Null;
+        r.ingest(missing, "a");
+        r.ingest(valid.clone(), "a");
+        r.ingest(valid, "a");
+        assert_eq!(r.window_samples.len(), 1);
+        assert_eq!(r.displayed_usage().unwrap().input, 40);
+        assert_eq!(r.turns.turns["t"].responses.len(), 1);
+        assert!(!r.turns.turns["t"].quote().partial);
+    }
+
+    #[test]
+    fn moved_rollout_with_different_prefix_is_replayed_from_its_own_start() {
+        let root = temp();
+        let before = root.join("before.jsonl");
+        let after = root.join("after.jsonl");
+        fs::write(&before, format!("{}\n", record("a", "r1", 10))).unwrap();
+        fs::write(
+            &after,
+            format!("{}\n{}\n", record("a", "r2", 20), record("a", "r3", 30)),
+        )
+        .unwrap();
+        let mut r = Rollout::default();
+        r.read(&before, "a").unwrap();
+        r.read(&after, "a").unwrap();
+        assert_eq!(r.usage.unwrap().input, 50);
+        assert_eq!(r.window_samples.len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cumulative_delta_covering_multiple_responses_has_unknown_price() {
+        let mut r = Rollout {
+            model: "gpt-6.1-sol".into(),
+            ..Default::default()
+        };
+        r.ingest(tests::event(100, 60, 20), "a");
+        let mut multi = tests::event(220, 160, 35);
+        multi["payload"]["info"]["last_token_usage"] =
+            json!({"input_tokens":40,"cached_input_tokens":30,"output_tokens":5});
+        r.ingest(multi, "a");
+        assert_eq!(r.displayed_usage().unwrap().raw_total(), 255);
+        assert!(r.usd().is_none());
+        assert_eq!(r.window_samples[0].model_source, "unknown");
+    }
+
+    #[test]
+    fn scanner_recovers_unindexed_archived_rollout_but_sidebar_uses_only_state_rows() {
+        let root = temp();
+        let db = Connection::open(root.join("state_5.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE threads(id TEXT PRIMARY KEY,title TEXT,cwd TEXT,rollout_path TEXT,source TEXT,archived INTEGER,tokens_used INTEGER,updated_at INTEGER);").unwrap();
+        drop(db);
+        let id = "00000000-0000-4000-8000-000000000001";
+        let name = format!("rollout-2026-01-01T00-00-00-{id}.jsonl");
+        let header = json!({"type":"session_meta","payload":{"id":id,"source":"cli","cwd":"C:/old/one-project"}});
+        for dir in ["archived_sessions", "sessions"] {
+            let path = root.join(dir);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join(&name),
+                format!("{header}\n{}\n", record(id, "r1", 20)),
+            )
+            .unwrap();
+        }
+        let mut reader = Reader {
+            home: root.clone(),
+            ..Default::default()
+        };
+        let catalog = reader.ledger_catalog().unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].id, id);
+        assert_eq!(
+            reader
+                .read_thread(&catalog[0])
+                .unwrap()
+                .window_samples
+                .len(),
+            1
+        );
+        assert_eq!(reader.ledger_catalog().unwrap().len(), 1);
+        assert!(reader.snapshot(None).unwrap()["sessions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn missing_model_cost_keeps_other_models_without_guessing_internal_prices() {

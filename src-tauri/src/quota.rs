@@ -18,7 +18,71 @@ pub struct Feed {
     child: Arc<Mutex<Option<Child>>>,
     stopped: Arc<AtomicBool>,
 }
+#[cfg(windows)]
+fn desktop_executable() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+        Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+    };
+    let family: Vec<u16> = "OpenAI.Codex_2p2nqsd0c76g0\0".encode_utf16().collect();
+    let (mut count, mut length) = (0, 0);
+    unsafe {
+        if GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            ptr::null_mut(),
+            &mut length,
+            ptr::null_mut(),
+        ) != ERROR_INSUFFICIENT_BUFFER
+        {
+            return None;
+        }
+        let mut names = vec![ptr::null_mut(); count as usize];
+        let mut buffer = vec![0u16; length as usize];
+        if GetPackagesByPackageFamily(
+            family.as_ptr(),
+            &mut count,
+            names.as_mut_ptr(),
+            &mut length,
+            buffer.as_mut_ptr(),
+        ) != ERROR_SUCCESS
+        {
+            return None;
+        }
+        for name in names.into_iter().take(count as usize) {
+            let mut size = 0;
+            if GetPackagePathByFullName(name, &mut size, ptr::null_mut())
+                != ERROR_INSUFFICIENT_BUFFER
+            {
+                continue;
+            }
+            let mut path = vec![0u16; size as usize];
+            if GetPackagePathByFullName(name, &mut size, path.as_mut_ptr()) == ERROR_SUCCESS
+                && size > 1
+            {
+                let binary = PathBuf::from(OsString::from_wide(&path[..size as usize - 1]))
+                    .join("app/resources/codex.exe");
+                if binary.is_file() {
+                    return Some(binary);
+                }
+            }
+        }
+    }
+    None
+}
 fn executable() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        static DESKTOP: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        if let Some(binary) = DESKTOP
+            .get_or_init(desktop_executable)
+            .as_ref()
+            .filter(|p| p.is_file())
+        {
+            return Some(binary.clone());
+        }
+    }
     let mut candidates = vec![];
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("Programs/OpenAI/Codex/bin/codex.exe"));
@@ -104,10 +168,10 @@ impl Feed {
             }
         });
     }
-    fn connected(&self) -> Result<Option<(Value, Option<Value>)>, ()> {
+    fn connect(&self) -> Result<(ChildStdin, mpsc::Receiver<Value>), ()> {
         let exe = executable().ok_or(())?;
         let mut cmd = Command::new(exe);
-        cmd.arg("app-server")
+        cmd.args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -136,9 +200,13 @@ impl Feed {
             &rx,
             1,
             "initialize",
-            json!({"clientInfo":{"name":"qufu_codex_dashboard","title":"Qufu Codex Dashboard","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"clientInfo":{"name":"qufu_codex_dashboard","title":"Qufu Codex Dashboard","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
         )?;
         writeln!(input, "{}", json!({"method":"initialized","params":{}})).map_err(|_| ())?;
+        Ok((input, rx))
+    }
+    fn connected(&self) -> Result<Option<(Value, Option<Value>)>, ()> {
+        let (mut input, rx) = self.connect()?;
         let mut result = request(&mut input, &rx, 2, "account/rateLimits/read", json!({}))?;
         let value = scoped_snapshot(&result).ok_or(())?;
         if value["primary"]["used_percent"].is_number()
@@ -172,6 +240,62 @@ impl Feed {
         v["stale"] = json!(chrono::Utc::now().timestamp() - v["at"].as_i64().unwrap_or(0) > 90);
         Some(v)
     }
+}
+
+pub fn native_usage(thread: Option<&str>) -> Result<Value, String> {
+    let feed = Feed::default();
+    let read = || -> Result<Value, String> {
+        let (mut input, rx) = feed.connect().map_err(|_| "initialize_unavailable")?;
+        let scope = |value: &Value| {
+            scoped_snapshot(value).and_then(|v| v["account_key"].as_str().map(str::to_owned))
+        };
+        let before = request(&mut input, &rx, 2, "account/rateLimits/read", json!({}))
+            .ok()
+            .and_then(|v| scope(&v))
+            .ok_or("account_unverified")?;
+        let account = request(&mut input, &rx, 3, "account/usage/read", json!({}))
+            .map_err(|_| "usage_rpc_unavailable")?;
+        let mut result = json!({"observedAt":chrono::Utc::now().timestamp(),"scope":before,"summary":account["summary"],"dailyUsageBuckets":account["dailyUsageBuckets"],"threadUsage":null,"threadStatus":"not_requested"});
+        if let Some(exe) = executable() {
+            let mut version = Command::new(exe);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                version.creation_flags(0x08000000);
+            }
+            if let Ok(output) = version.arg("--version").output() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(value) = stdout.trim().strip_prefix("codex-cli ") {
+                    result["cliVersion"] = json!(value);
+                }
+            }
+        }
+        if let Some(thread) = thread {
+            match request(
+                &mut input,
+                &rx,
+                4,
+                "account/usage/read",
+                json!({"threadId":thread}),
+            ) {
+                Ok(v) if v["threadUsage"]["threadId"].as_str() == Some(thread) => {
+                    result["threadUsage"] = v["threadUsage"].clone();
+                    result["threadStatus"] = json!("available");
+                }
+                Ok(_) => result["threadStatus"] = json!("no_matching_thread_usage"),
+                Err(_) => result["threadStatus"] = json!("thread_rpc_unavailable"),
+            }
+        }
+        let after = request(&mut input, &rx, 5, "account/rateLimits/read", json!({}))
+            .ok()
+            .and_then(|v| scope(&v));
+        if after.as_deref() != Some(&before) {
+            return Err("account_changed_or_unverified".into());
+        }
+        Ok(result)
+    }();
+    feed.disconnect();
+    read
 }
 
 #[cfg(test)]

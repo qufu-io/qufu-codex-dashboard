@@ -1,5 +1,21 @@
 # Measurements and history
 
+## Response accounting since 1.2.3
+
+The local usage ledger keeps response identifiers, observed event times, thread and turn relationships, token categories, and the source of each model label. A response model reported by the server, a reroute, a sampling selection and a turn default carry different evidence. A missing served model stays unknown. Forks can contain copied messages. Session and portfolio totals use response identity and verified overlap before combining those records. Cached input is included in input, and reasoning is included in output. Context still uses the latest recorded occupancy and model window.
+
+Session and weekly pricing use per-response API list prices. For GPT-6.3 Astra, total input including cache selects the long-context tariff above 272,000 tokens. The selected tariff applies to the entire response. Cache writes with an unknown retention period contribute a partial dollar subtotal. Event-time and frozen-reference quotes are stored separately. Historical prices use documented effective dates where available and the application's observation date for other catalog changes. The native account allowance and purchased credits have separate units. [OpenAI API prices](https://developers.openai.com/api/docs/pricing) · [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) · [Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+The weekly fit compares the price of eligible unique responses against non-overlapping increases in the official percentage within the same account, plan, limit and reset window. Each accepted observation contributes `100 × eligible API dollars / percentage-point increase`. The median estimates the full-week value for the observed mix. Holdouts use earlier completed reset cohorts. Diagnostics include the accepted and rejected observations, validation sample count, median and p90 error. Unexplained account traffic, missing responses and changes in usage mix constrain attribution. The dashboard can leave a gap when recent evidence fails those checks. Confirmed automatic safety-review responses retain their raw tokens and contribute zero to the quota numerator. The 1.2.2 tooltip still describes the historical GPT-5.4 review scenario. Version 1.2.3 uses role evidence and per-call pricing. [OpenAI plan and credit accounting](https://help.openai.com/en/articles/12642688-chatgpt-rate-card-for-plus-pro-and-business)
+
+### Local diagnostics
+
+- `--usage-diagnose OUTPUT.json [THREAD_ID]` reads official account activity and optional thread usage via the Codex App Server. The report checks account scope before and after the read, and pairs server day labels with observed UTC local totals. A null server field stays unknown. A separate App Server cannot be assumed to receive another process's live thread events. [App Server protocol](https://learn.chatgpt.com/docs/app-server)
+- `--weekly-replay BACKUP.sqlite3 CUTOFF_UNIX OUTPUT.json [PRICES.json]` reads a consistent backup and available local rollouts. The optional saved catalog supplies observed tariff revisions without a network request. The report identifies its tariff generation. Reproduction requires the same rollout evidence, cutoff and tariff basis. Older or deleted rollout content can prevent reconstruction.
+- `--period-report DATABASE_DIRECTORY ACCOUNT_SCOPE FROM_UNIX UNTIL_UNIX OUTPUT.json [SUBSCRIPTION_USD]` reports locally observed costs for a half-open billing period and projects with available attribution. The optional subscription fee is a user-supplied amount. The hypothetical full-use amount scales an available weekly estimate by the supplied period in days divided by seven. Confirmed reset events begin with this release. Earlier promotional attribution can be unknown.
+
+The following sections also document earlier measurement versions. Their fixed short-context and GPT-5.4 review assumptions applied to earlier releases.
+
 Official session measurements, API-equivalent costs and learned account-quota projections have distinct scopes and units.
 
 ## Official measurements

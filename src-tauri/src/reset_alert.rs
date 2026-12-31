@@ -35,6 +35,7 @@ struct ResetCredit {
 
 #[derive(Default)]
 pub(crate) struct ResetAlert {
+    pending: Vec<(i64, String, String, String, &'static str, i64)>,
     scope: Option<(String, String, String)>,
     windows: BTreeMap<i64, Window>,
     banked: Option<(i64, BankedResets)>,
@@ -42,6 +43,24 @@ pub(crate) struct ResetAlert {
 }
 
 impl ResetAlert {
+    pub(crate) fn flush_evidence(&mut self, db_path: &Path) -> rusqlite::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut db = rusqlite::Connection::open(db_path)?;
+        db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS quota_reset_events_v3(at INTEGER NOT NULL,scope TEXT NOT NULL,plan TEXT NOT NULL,limit_id TEXT NOT NULL,kind TEXT NOT NULL,minutes INTEGER NOT NULL,PRIMARY KEY(at,scope,plan,limit_id,kind,minutes))")?;
+        for (at, account, plan, limit, kind, minutes) in &self.pending {
+            tx.execute(
+                "INSERT OR IGNORE INTO quota_reset_events_v3 VALUES(?1,?2,?3,?4,?5,?6)",
+                rusqlite::params![at, account, plan, limit, kind, minutes],
+            )?;
+        }
+        tx.commit()?;
+        self.pending.clear();
+        Ok(())
+    }
     pub(crate) fn observe(&mut self, snapshot: &Value, reset_credits: Option<&Value>) -> bool {
         let Some(at) = snapshot["at"].as_i64() else {
             return false;
@@ -80,6 +99,7 @@ impl ResetAlert {
             .collect();
         let same_scope = scope.is_some() && scope == self.scope;
         let mut fired = false;
+        let mut signals = Vec::new();
         if same_scope {
             for (minutes, next) in &mut windows {
                 let Some(old) = self.windows.get(minutes) else {
@@ -92,6 +112,12 @@ impl ResetAlert {
                     .is_some_and(|(old, new)| old <= at && at < new);
                 let replenished = (next.used_percent == 0. && old.used_percent > 0.)
                     || old.used_percent - next.used_percent > MIN_REMAINING_GAIN + 1e-9;
+                if scheduled {
+                    signals.push(("scheduled", *minutes));
+                }
+                if replenished {
+                    signals.push(("replenished", *minutes));
+                }
                 let signal = match (scheduled, replenished) {
                     (true, true) => ResetSignal::Both,
                     (true, false) => ResetSignal::Scheduled,
@@ -123,21 +149,45 @@ impl ResetAlert {
         if let Some(next) = reset_credits.and_then(|data| BankedResets::deserialize(data).ok()) {
             if let Some((old_at, old)) = &self.banked {
                 let old_rows = old.credits.as_deref().unwrap_or_default();
-                let new_grant_or_redemption = next.credits.iter().flatten().any(|credit| {
+                let mut grant = next.available_count > old.available_count;
+                let mut redeemed = false;
+                for credit in next.credits.iter().flatten() {
                     let previous = old_rows.iter().find(|row| row.id == credit.id);
                     match credit.status.as_str() {
                         "available" => {
-                            previous.is_none() && (*old_at..=at).contains(&credit.granted_at)
+                            grant |=
+                                previous.is_none() && (*old_at..=at).contains(&credit.granted_at);
                         }
-                        "redeemed" => previous.is_some_and(|row| {
-                            matches!(row.status.as_str(), "available" | "redeeming")
-                        }),
-                        _ => false,
+                        "redeemed" => {
+                            redeemed |= previous.is_some_and(|row| {
+                                matches!(row.status.as_str(), "available" | "redeeming")
+                            })
+                        }
+                        _ => (),
                     }
-                });
-                fired |= next.available_count > old.available_count || new_grant_or_redemption;
+                }
+                if grant {
+                    signals.push(("banked_grant", 0));
+                }
+                if redeemed {
+                    signals.push(("banked_redeemed", 0));
+                }
+                fired |= grant || redeemed;
             }
             self.banked = Some((at, next));
+        }
+        if let Some((account, limit, plan)) = &scope {
+            self.pending
+                .extend(signals.into_iter().map(|(kind, minutes)| {
+                    (
+                        at,
+                        account.clone(),
+                        plan.clone(),
+                        limit.clone(),
+                        kind,
+                        minutes,
+                    )
+                }));
         }
         self.scope = scope;
         self.windows = windows;
@@ -239,6 +289,36 @@ mod tests {
         assert!(!observe(&mut alert, &reading(100, "a", 0., 1.)));
         assert!(observe(&mut alert, &reading(110, "a", 0., 0.)));
         assert!(!observe(&mut alert, &reading(120, "a", 0., 0.)));
+    }
+
+    #[test]
+    fn evidence_distinguishes_a_banked_grant_from_replenishment() {
+        let mut alert = ResetAlert::default();
+        let path = std::env::temp_dir().join(format!(
+            "qufu-reset-evidence-{}.sqlite",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let empty = json!({"availableCount":0});
+        let one = json!({"availableCount":1});
+        assert!(!alert.observe(&reading(100, "test", 0., 90.), Some(&empty)));
+        assert!(alert.observe(&reading(110, "test", 0., 90.), Some(&one)));
+        assert!(alert.observe(&reading(120, "test", 0., 1.), Some(&empty)));
+        alert.flush_evidence(&path).unwrap();
+        alert.flush_evidence(&path).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let signals: Vec<(String, i64)> = db
+            .prepare("SELECT kind,minutes FROM quota_reset_events_v3 ORDER BY at")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            signals,
+            vec![("banked_grant".into(), 0), ("replenished".into(), 10080)]
+        );
+        drop(db);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
