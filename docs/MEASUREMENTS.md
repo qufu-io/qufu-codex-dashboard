@@ -1,5 +1,11 @@
 # Measurements and history
 
+## Direct weekly projection since 1.2.5
+
+The weekly numerator sums API list-price equivalents for eligible unique responses bracketed by matching account, plan and quota readings during this reset period. Calls between unchanged percentage readings also count. Verified guardian reviews remain in raw accounting and are excluded from eligible costs. For older records a verified thread role and response ID can establish a free review even when its rollout is unavailable.
+
+With positive official usage, the projected full capacity equals the observed subtotal times 100 divided by the percentage used. At zero percent the capacity is unknown. Gaps, missing prices and small percentages limit confidence. The API equivalent depends on the local workload and available model labels. The prior regression and its last-three-window comparison are retained for diagnostics. The original observations and earlier chart caches are preserved.
+
 ## Weekly model calibration since 1.2.4
 
 For each continuous, fully priced interval, the predictor sums per-model fixed-reference USD times learned percentage points per reference dollar. All eligible history in the verified account, plan and bucket contributes to a nonnegative regularized fit with robust residual weights. Sparse models use a pooled rate. Collinear designs retain priors. Historical validation trains on earlier reset cohorts only. The weekly card projects the accepted mix in the active reset window, using event prices for its API equivalent.

@@ -5,8 +5,125 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod regression;
-pub(super) const METHOD: &str = "per-model-fixed-usd-v3";
+pub(super) const METHOD: &str = "observed-reset-period-v1";
 const WEEK: i64 = 7 * 86400;
+
+pub(super) fn current_period(
+    calls: &[Call],
+    points: &[Point],
+    scope: &str,
+    plan: &str,
+    limit: &str,
+    at: i64,
+    reset: i64,
+    percent: f64,
+) -> Value {
+    let mut result = json!({"method":METHOD,"basis":METHOD,"percent":percent,"reliability":"insufficient",
+        "used":null,"capacity":null,"apiUsdUsed":null,"apiUsdCapacity":null,
+        "intervals":0,"observedIntervals":0,"resets":1,"validationCount":0});
+    if scope.is_empty()
+        || plan.is_empty()
+        || limit.is_empty()
+        || !(0. ..=100.).contains(&percent)
+        || reset <= at
+        || reset.saturating_sub(at) > WEEK
+    {
+        return result;
+    }
+    let start = reset - WEEK;
+    let lo = points.partition_point(|p| p.at < start - 90);
+    let hi = points.partition_point(|p| p.at <= at);
+    let mut previous: Option<&Point> = None;
+    let mut dollars = 0.;
+    let mut raw = 0.;
+    let mut priced = 0usize;
+    let mut unknown = 0usize;
+    let mut gaps = 0usize;
+    let mut last_matched = None;
+    let mut boundary = start;
+    let mut saw_start = false;
+    for point in points[lo..hi]
+        .iter()
+        .filter(|p| p.minutes == 10080 && p.limit == limit && !p.scope.is_empty())
+    {
+        let prior = previous.replace(point);
+        if point.at < start
+            || point.scope != scope
+            || point.plan.as_deref() != Some(plan)
+            || point.reset.abs_diff(reset) > 90
+        {
+            continue;
+        }
+        let Some(old) = prior else {
+            saw_start = point.percent == 0.;
+            continue;
+        };
+        let same_account = old.scope == scope
+            && old.plan.as_deref() == Some(plan)
+            && old.epoch == point.epoch
+            && point.epoch > 0;
+        if !same_account || point.at <= old.at || point.at - old.at > 90 {
+            gaps += 1;
+            continue;
+        }
+        if old.at >= start
+            && (old.reset.abs_diff(reset) > 90 || (old.percent > 0. && point.percent == 0.))
+        {
+            dollars = 0.;
+            raw = 0.;
+            priced = 0;
+            unknown = 0;
+            gaps = 0;
+            last_matched = None;
+            boundary = point.at;
+            saw_start = true;
+            continue;
+        }
+        if old.at < start || old.percent == 0. && old.at == start {
+            saw_start = true;
+        }
+        let from = calls.partition_point(|call| call.at <= old.at || call.at < boundary);
+        let until = calls.partition_point(|call| call.at <= point.at);
+        for call in &calls[from..until] {
+            if call.free_review {
+                continue;
+            }
+            if let Some(cost) = call
+                .event_usd
+                .filter(|v| call.complete && v.is_finite() && *v >= 0.)
+            {
+                dollars += cost;
+                raw += call.tokens;
+                priced += 1;
+            } else {
+                unknown += 1;
+            }
+        }
+        last_matched = Some(point.at);
+    }
+    result["intervals"] = json!(priced);
+    result["observedIntervals"] = json!(priced + unknown);
+    result["unpricedResponses"] = json!(unknown);
+    result["observationGaps"] = json!(gaps);
+    result["periodStart"] = json!(boundary);
+    if priced > 0 {
+        result["apiUsdUsed"] = json!(dollars);
+        result["used"] = json!(raw);
+    } else if saw_start && percent == 0. && unknown == 0 && gaps == 0 {
+        result["apiUsdUsed"] = json!(0.);
+        result["used"] = json!(0.);
+    }
+    if percent > 0. && dollars > 0. && last_matched == Some(at) {
+        result["apiUsdCapacity"] = json!(100. * dollars / percent);
+        result["capacity"] = json!(100. * raw / percent);
+        result["reliability"] = json!(if gaps > 0 || !saw_start || unknown > 0 || percent < 5. {
+            "unstable"
+        } else {
+            "limited"
+        });
+    }
+    result
+}
 
 #[derive(Default, Debug)]
 pub(super) struct Call {
@@ -172,15 +289,61 @@ fn ratio(rows: &[&Observation], cost: impl Fn(&Observation) -> f64) -> f64 {
 }
 
 pub(super) fn fit(history: &[Observation], at: i64, current_reset: i64, percent: f64) -> Value {
-    let prior = &history[..history.partition_point(|r| r.end <= at)];
-    let all = prior;
+    let all = &history[..history.partition_point(|r| r.end <= at)];
+    let mut result = fit_period(all, at, current_reset, percent);
+    let mut windows = vec![current_reset];
+    let mut start = 0;
+    for (index, row) in all.iter().enumerate().rev() {
+        if row.delta <= 0. || windows.iter().any(|reset| reset.abs_diff(row.reset) <= 90) {
+            continue;
+        }
+        if windows.len() == 3 {
+            start = index + 1;
+            break;
+        }
+        windows.push(row.reset);
+    }
+    while start < all.len()
+        && all[start].delta <= 0.
+        && !windows
+            .iter()
+            .any(|reset| reset.abs_diff(all[start].reset) <= 90)
+    {
+        start += 1;
+    }
+    let recent = if start == 0 {
+        result.clone()
+    } else {
+        fit_period(&all[start..], at, current_reset, percent)
+    };
+    let mut diagnostics = json!({"windowCount":windows.len(),"resetTimes":windows});
+    for key in [
+        "reliability",
+        "intervals",
+        "observedIntervals",
+        "matchedPercentagePointFraction",
+        "validationCount",
+        "validationCohorts",
+        "medianErrorPercent",
+        "p90ErrorPercent",
+        "apiUsdCapacity",
+        "apiUsdUsed",
+        "rejections",
+    ] {
+        diagnostics[key] = recent[key].clone();
+    }
+    result["recentThreeWindows"] = diagnostics;
+    result
+}
+
+fn fit_period(all: &[Observation], at: i64, current_reset: i64, percent: f64) -> Value {
     let accepted: Vec<_> = all.iter().filter(|r| r.rejected.is_none()).collect();
     let mut rejected = BTreeMap::new();
     for reason in all.iter().filter_map(|r| r.rejected) {
         *rejected.entry(reason).or_insert(0usize) += 1;
     }
     let resets: BTreeSet<_> = accepted.iter().map(|r| r.reset).collect();
-    let mut result = json!({"basis":METHOD,"method":METHOD,"percent":percent,"used":null,"capacity":null,"apiUsdUsed":null,"apiUsdCapacity":null,"intervals":accepted.len(),"observedIntervals":all.len(),"resets":resets.len(),"reliability":"insufficient","validationCount":0,"rejections":rejected,"pricedProxyResponses":accepted.iter().map(|r|r.proxy).sum::<usize>(),"observedResponseCount":all.iter().map(|r|r.responses).sum::<usize>(),"tariffBasis":"response-time","reviewProxy":null});
+    let mut result = json!({"basis":"per-model-fixed-usd-v4","method":"per-model-fixed-usd-v4","percent":percent,"used":null,"capacity":null,"apiUsdUsed":null,"apiUsdCapacity":null,"intervals":accepted.len(),"observedIntervals":all.len(),"resets":resets.len(),"reliability":"insufficient","validationCount":0,"rejections":rejected,"pricedProxyResponses":accepted.iter().map(|r|r.proxy).sum::<usize>(),"observedResponseCount":all.iter().map(|r|r.responses).sum::<usize>(),"tariffBasis":"response-time","reviewProxy":null});
     let mut errors = Vec::new();
     let mut tested_windows = 0;
     for reset in &resets {
@@ -292,7 +455,29 @@ pub(super) fn migrate(db: &Connection) -> rusqlite::Result<()> {
             tier TEXT NOT NULL,tier_source TEXT NOT NULL,effort TEXT,cache_ttl TEXT,usage_json TEXT NOT NULL,
             event_usd REAL,fixed_usd REAL,eligible INTEGER NOT NULL,complete INTEGER NOT NULL,
             event_tariff INTEGER NOT NULL,fixed_tariff TEXT NOT NULL, raw INTEGER NOT NULL,method TEXT NOT NULL);
-        CREATE INDEX IF NOT EXISTS response_evidence_time ON response_evidence_v2(at);")
+        CREATE INDEX IF NOT EXISTS response_evidence_time ON response_evidence_v2(at);
+        CREATE TABLE IF NOT EXISTS verified_guardians_v4(thread TEXT PRIMARY KEY);")
+}
+
+pub(super) fn recover_guardians(
+    db: &Connection,
+    threads: &[data::Thread],
+) -> rusqlite::Result<bool> {
+    let mut changed = false;
+    let mut add = db.prepare_cached("INSERT OR IGNORE INTO verified_guardians_v4 VALUES(?1)")?;
+    let mut revoke = db.prepare_cached("DELETE FROM verified_guardians_v4 WHERE thread=?1")?;
+    for thread in threads {
+        if thread.id.is_empty() {
+            continue;
+        }
+        let source = serde_json::from_str(&thread.source).unwrap_or_else(|_| json!(&thread.source));
+        match data::role_from_source(&source) {
+            "safety_review" => changed |= add.execute([&thread.id])? > 0,
+            "unknown" => (),
+            _ => changed |= revoke.execute([&thread.id])? > 0,
+        }
+    }
+    Ok(changed)
 }
 
 fn path_key(path: &str) -> String {
@@ -504,7 +689,7 @@ pub(super) fn refresh_prices(db: &Connection) -> rusqlite::Result<()> {
     drop(rows);
     drop(q);
     if changed {
-        tx.execute("DELETE FROM chart_accounts_v3", [])?;
+        tx.execute("DELETE FROM chart_accounts_v5", [])?;
     }
     tx.execute(
         "INSERT OR REPLACE INTO response_quote_generation_v2 VALUES(1,?1)",
@@ -537,7 +722,10 @@ fn qualifies(
 
 pub(super) fn load_calls(db: &Connection) -> rusqlite::Result<Vec<Call>> {
     let mut q=db.prepare("SELECT e.at,e.raw,e.event_usd,e.fixed_usd,e.eligible=0,e.complete,e.model_source!='response',p.price_model,e.tier FROM response_evidence_v2 e LEFT JOIN response_quote_inputs_v2 p USING(id) WHERE NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=e.id)
-        UNION ALL SELECT at,noncached+cached+output,NULL,NULL,0,0,1,NULL,NULL FROM usage u WHERE NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) ORDER BY at")?;
+        UNION ALL SELECT at,noncached+cached+output,NULL,NULL,g.thread IS NOT NULL,0,1,NULL,NULL
+        FROM usage u LEFT JOIN verified_guardians_v4 g ON g.thread=u.thread
+          AND u.id GLOB 'response:?*' AND u.id NOT GLOB 'response:anonymous:*'
+        WHERE NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) ORDER BY at")?;
     let rows = q.query_map([], |r| {
         Ok(Call {
             model: regression::group(
@@ -733,7 +921,11 @@ pub(super) fn summarize_period(
     };
     let mut banked_period = Totals::default();
     let mut q=db.prepare("SELECT e.at,e.raw,e.eligible,e.complete,e.event_usd,e.fixed_usd,e.role,e.thread,e.model_source!='response' FROM response_evidence_v2 e WHERE e.at>=?1 AND e.at<?2 AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=e.id)
-        UNION ALL SELECT u.at,u.noncached+u.cached+u.output,-1,0,NULL,NULL,'unknown',u.thread,1 FROM usage u WHERE u.at>=?1 AND u.at<?2 AND NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) ORDER BY 1")?;
+        UNION ALL SELECT u.at,u.noncached+u.cached+u.output,CASE WHEN g.thread IS NULL THEN -1 ELSE 0 END,0,NULL,NULL,
+          CASE WHEN g.thread IS NULL THEN 'unknown' ELSE 'safety_review' END,u.thread,1
+        FROM usage u LEFT JOIN verified_guardians_v4 g ON g.thread=u.thread
+          AND u.id GLOB 'response:?*' AND u.id NOT GLOB 'response:anonymous:*'
+        WHERE u.at>=?1 AND u.at<?2 AND NOT EXISTS(SELECT 1 FROM response_evidence_v2 e WHERE e.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded s WHERE s.id=u.id) AND NOT EXISTS(SELECT 1 FROM usage_superseded_v2 s WHERE s.id=u.id) ORDER BY 1")?;
     let mut all = Totals::default();
     let mut projects = BTreeMap::<String, Totals>::new();
     let mut roles = BTreeMap::<String, usize>::new();
@@ -778,7 +970,7 @@ pub(super) fn summarize_period(
             .add(raw, eligible, complete, event, fixed, r.get(8)?);
         *roles.entry(r.get(6)?).or_default() += 1;
     }
-    let snapshot=db.query_row("SELECT sol FROM chart_daily_v3 WHERE minutes=10080 AND scope=?1 AND at>=?2 AND at<?3 AND sol IS NOT NULL ORDER BY at DESC LIMIT 1",params![scope,from,until],|r|r.get::<_,String>(0)).optional()?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
+    let snapshot=db.query_row("SELECT sol FROM chart_daily_v5 WHERE minutes=10080 AND scope=?1 AND at>=?2 AND at<?3 AND sol IS NOT NULL ORDER BY at DESC LIMIT 1",params![scope,from,until],|r|r.get::<_,String>(0)).optional()?.and_then(|s|serde_json::from_str::<Value>(&s).ok());
     let cap = snapshot
         .as_ref()
         .filter(|v| v["at"].as_i64().is_some_and(|at| until - at <= WEEK))
@@ -951,6 +1143,131 @@ mod tests {
         }
     }
     #[test]
+    fn recent_reliability_includes_rejected_windows_and_excludes_older_evidence() {
+        let (mut points, mut calls) = (Vec::new(), Vec::new());
+        for i in 1..=4 {
+            cohort(
+                &mut points,
+                &mut calls,
+                1000 * i,
+                if i == 1 { 60. } else { 10. },
+            );
+        }
+        for call in &mut calls[5..10] {
+            call.complete = false;
+        }
+        let rows = observations(&calls, &points, "a", "pro", "codex");
+        let result = fit(&rows, 4300, 4400, 25.);
+        let recent = &result["recentThreeWindows"];
+        assert_eq!(recent["resetTimes"], json!([4400, 3400, 2400]));
+        assert_eq!(recent["intervals"], 10);
+        assert_eq!(recent["observedIntervals"], 15);
+        assert_eq!(recent["validationCount"], 5);
+        assert_eq!(recent["medianErrorPercent"], 0.);
+        assert_eq!(result["intervals"], 15);
+        assert_eq!(result["observedIntervals"], 20);
+        assert_eq!(
+            fit(&rows, 3300, 3400, 25.)["recentThreeWindows"]["resetTimes"],
+            json!([3400, 2400, 1400])
+        );
+    }
+
+    #[test]
+    fn guardian_recovery_is_scoped_idempotent_and_never_guesses_legacy_or_review_roles() {
+        let db = Connection::open_in_memory().unwrap();
+        migrate(&db).unwrap();
+        db.execute_batch("CREATE TABLE usage(id TEXT PRIMARY KEY,thread TEXT,at INTEGER,noncached REAL,cached REAL,output REAL);
+            CREATE TABLE usage_superseded(id TEXT PRIMARY KEY);
+            INSERT INTO usage VALUES('response:known','g',1,1,2,3),('response:anonymous:x','g',2,1,2,3),
+                ('legacy:other','g',3,1,2,3),('response:user','u',4,1,2,3);").unwrap();
+        let thread = |id: &str, source: Value| data::Thread {
+            id: id.into(),
+            title: String::new(),
+            workspace: String::new(),
+            group: String::new(),
+            path: String::new(),
+            source: source.to_string(),
+            archived: true,
+            tokens: None,
+            updated: 0,
+            parent: None,
+            project_id: None,
+        };
+        let threads = [
+            thread("g", json!({"subagent":{"other":"guardian"}})),
+            thread("u", json!({"subagent":"review"})),
+        ];
+        assert!(recover_guardians(&db, &threads).unwrap());
+        assert!(!recover_guardians(&db, &threads).unwrap());
+        let calls = load_calls(&db).unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].tokens, 6.);
+        assert!(calls[0].free_review);
+        assert!(calls[1..]
+            .iter()
+            .all(|call| !call.free_review && !call.complete));
+        assert!(recover_guardians(&db, &[thread("g", json!("cli"))]).unwrap());
+        assert!(!load_calls(&db).unwrap()[0].free_review);
+    }
+
+    #[test]
+    fn weekly_amount_is_the_sum_since_reset_even_between_percentage_changes() {
+        let reset = 604900;
+        let points = vec![
+            point(90, 100, 99.),
+            point(100, reset, 0.),
+            point(110, reset + 1, 1.),
+            point(120, reset, 1.),
+            point(130, reset, 4.),
+            point(140, reset, 100.),
+        ];
+        let calls = vec![
+            call(95, 99.),
+            call(105, 2.),
+            call(115, 1.),
+            Call {
+                free_review: true,
+                ..call(117, 10.)
+            },
+            call(125, 5.),
+            call(135, 4.),
+        ];
+        let at = |time, pct| current_period(&calls, &points, "a", "pro", "codex", time, reset, pct);
+        assert!(at(100, 0.)["apiUsdCapacity"].is_null());
+        assert_eq!(at(110, 1.)["apiUsdUsed"], 2.);
+        assert_eq!(at(120, 1.)["apiUsdUsed"], 3.);
+        assert_eq!(at(130, 4.)["apiUsdCapacity"], 200.);
+        assert_eq!(at(140, 100.)["apiUsdCapacity"], 12.);
+    }
+
+    #[test]
+    fn early_reset_clears_old_usage_and_excludes_unattributed_calls() {
+        let reset = 604900;
+        let points = vec![
+            point(100, reset, 0.),
+            point(110, reset, 70.),
+            point(120, reset, 0.),
+            point(130, reset, 5.),
+            point(300, reset, 6.),
+            point(310, reset, 10.),
+        ];
+        let calls = vec![
+            call(105, 99.),
+            call(125, 2.),
+            call(210, 999.),
+            call(305, 3.),
+        ];
+        let result = current_period(&calls, &points, "a", "pro", "codex", 310, reset, 10.);
+        assert_eq!(result["apiUsdUsed"], 5.);
+        assert_eq!(result["apiUsdCapacity"], 50.);
+        assert_eq!(result["reliability"], "unstable");
+        assert!(
+            current_period(&calls, &points, "b", "pro", "codex", 310, reset, 10.)["apiUsdUsed"]
+                .is_null()
+        );
+    }
+
+    #[test]
     fn standard_astra_starts_at_three_and_learns_a_different_ratio() {
         let (mut points, mut calls) = (Vec::new(), Vec::new());
         for i in 1..=20 {
@@ -1116,8 +1433,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         migrate(&db).unwrap();
         db.execute_batch(
-            "CREATE TABLE chart_accounts_v3(scope TEXT PRIMARY KEY);
-            INSERT INTO chart_accounts_v3 VALUES('a');
+            "CREATE TABLE chart_accounts_v5(scope TEXT PRIMARY KEY);
+            INSERT INTO chart_accounts_v5 VALUES('a');
             INSERT INTO response_quote_inputs_v2 VALUES('response:new','gpt-6.4-astra',NULL);",
         )
         .unwrap();
@@ -1158,7 +1475,7 @@ mod tests {
         refresh_prices(&db).unwrap();
         assert_eq!(read(), (Some(0.0058), Some(0.0058), true, 1040));
         assert_eq!(
-            db.query_row("SELECT count(*) FROM chart_accounts_v3", [], |r| r
+            db.query_row("SELECT count(*) FROM chart_accounts_v5", [], |r| r
                 .get::<_, i64>(0))
                 .unwrap(),
             0

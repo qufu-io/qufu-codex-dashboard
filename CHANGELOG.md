@@ -2,6 +2,13 @@
 
 Notable user-facing changes. Releases use semantic versioning; published tags are not rewritten.
 
+## 1.2.5
+
+- Sum priced account-attributed responses since the weekly reset and project full capacity from the official percentage.
+- Recover verified historical safety reviews and keep the last three windows separate in diagnostic comparisons.
+
+See [bilingual release notes](docs/CHANGES-1.2.5.md).
+
 ## 1.2.4
 
 - Fit model-specific weekly quota weights from all eligible history and project the current window's observed model mix.
